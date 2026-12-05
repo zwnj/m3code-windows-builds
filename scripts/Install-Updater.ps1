@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$Repository,
-    [string]$DataHome = (Join-Path $env:USERPROFILE '.m3code'),
+    [string]$DataHome = (Join-Path $env:USERPROFILE '.t3'),
     [string[]]$ExtraBackupPaths = @(),
     [string]$DailyTime = '09:00'
 )
@@ -12,7 +12,7 @@ if ($existing -and $existing -ne $DataHome) { throw "Existing T3CODE_HOME is $ex
 $root = Join-Path $env:LOCALAPPDATA 'M3CodePersonalUpdater'
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'Update.ps1') (Join-Path $root 'Update.ps1') -Force
-$paths = @($DataHome, (Join-Path $env:APPDATA 'M3 Code'), (Join-Path $env:APPDATA 'T3 Code'), (Join-Path $env:APPDATA '@t3tools\desktop')) + $ExtraBackupPaths
+$paths = @($DataHome, (Join-Path $env:APPDATA 'M3 Code'), (Join-Path $env:APPDATA 'T3 Code'), (Join-Path $env:APPDATA '@t3tools\desktop'), (Join-Path $env:APPDATA 't3code'), (Join-Path $env:APPDATA 't3code-v2')) + $ExtraBackupPaths
 @{ repository = $Repository; backupPaths = @($paths | Select-Object -Unique) } |
     ConvertTo-Json -Depth 4 | Set-Content (Join-Path $root 'settings.json') -Encoding UTF8
 [Environment]::SetEnvironmentVariable('T3CODE_HOME', $DataHome, 'User')

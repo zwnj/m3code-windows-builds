@@ -55,7 +55,7 @@ try {
     }
     # Check common process names and command lines; cannot prove all writers are stopped.
     $running = @(Get-CimInstance Win32_Process | Where-Object {
-        $_.ProcessId -ne $PID -and ($_.Name -match '^(M3 Code|T3 Code|t3|m3code|t3code)(\.exe)?$' -or
+        $_.ProcessId -ne $PID -and ($_.Name -match '^(?:(?:M3 Code|T3 Code)(?: \((?:Alpha|Beta|Nightly)\))?|t3|m3code|t3code|t3-resource-monitor)(?:\.exe)?$' -or
         ($_.CommandLine -and $_.CommandLine -match '(?i)(m3code|t3code).*(server|dev-runner)|server\.asar'))
     })
     if ($running.Count -gt 0) { throw 'M3/T3 processes may still be running. Stop them and retry.' }
