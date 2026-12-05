@@ -1,0 +1,171 @@
+name: Build M3 Code Windows x64
+
+on:
+    workflow_dispatch:
+    schedule:
+        - cron: '17 18 * * *'
+
+permissions:
+    contents: read
+
+concurrency:
+    group: windows-distribution
+    cancel-in-progress: false
+
+jobs:
+    check:
+        runs-on: ubuntu-latest
+        outputs:
+            sha: ${{ steps.check.outputs.sha }}
+            repository: ${{ steps.check.outputs.repository }}
+            tag: ${{ steps.check.outputs.tag }}
+            needed: ${{ steps.check.outputs.needed }}
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  persist-credentials: false
+            - id: check
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  repo=$(jq -er .repository config/upstream.json)
+                  branch=$(jq -er .branch config/upstream.json)
+                  profile=$(jq -er .profile config/upstream.json)
+                  # T3 migration requires an explicitly reviewed adapter and privacy policy.
+                  test "$repo" = MiaAI-Lab/m3code
+                  test "$profile" = m3code
+                  git check-ref-format "refs/heads/$branch"
+                  sha=$(git ls-remote "https://github.com/$repo.git" "refs/heads/$branch" | cut -f1)
+                  [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+                  tag="m3-${sha}-${GITHUB_SHA:0:12}"
+                  echo "sha=$sha" >> "$GITHUB_OUTPUT"
+                  echo "repository=$repo" >> "$GITHUB_OUTPUT"
+                  echo "tag=$tag" >> "$GITHUB_OUTPUT"
+                  if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                      echo 'needed=false' >> "$GITHUB_OUTPUT"
+                  else
+                      echo 'needed=true' >> "$GITHUB_OUTPUT"
+                  fi
+
+    build:
+        needs: check
+        if: needs.check.outputs.needed == 'true'
+        runs-on: windows-2022
+        timeout-minutes: 120
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  path: control
+                  persist-credentials: false
+            - run: git config --global core.longpaths true
+            - uses: actions/checkout@v6
+              with:
+                  repository: ${{ needs.check.outputs.repository }}
+                  ref: ${{ needs.check.outputs.sha }}
+                  path: upstream
+                  persist-credentials: false
+                  fetch-depth: 0
+            - uses: actions/setup-python@v6
+              with:
+                  python-version: '3.12'
+            - name: Source privacy gate and update isolation patch
+              shell: pwsh
+              run: |
+                  python control/scripts/privacy_check.py upstream control/config/privacy-allowlist.json
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  python control/scripts/prepare.py upstream
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  git -C upstream diff -- scripts/build-desktop-artifact.ts
+            - name: Verify compiler
+              shell: pwsh
+              run: |
+                  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+                  $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+                  if (!$install) { throw 'MSVC missing' }
+                  $msvc = Get-ChildItem (Join-Path $install 'VC\Tools\MSVC') -Directory |
+                      Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+                  if (!$msvc -or !(Test-Path (Join-Path $msvc.FullName 'lib\spectre\x64'))) {
+                      throw 'Latest MSVC lacks Spectre libraries; review runner image'
+                  }
+                  rustup target add x86_64-pc-windows-msvc
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            - uses: voidzero-dev/setup-vp@v1.22.0
+              with:
+                  working-directory: upstream
+                  run-install: false
+            - name: Install dependencies
+              working-directory: upstream
+              run: vp i --frozen-lockfile
+            - name: Build
+              working-directory: upstream
+              shell: pwsh
+              env:
+                  CI: 'true'
+                  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+                  T3CODE_DISABLE_AUTO_UPDATE: '1'
+              run: |
+                  $version = "1.0.$env:GITHUB_RUN_NUMBER"
+                  vp run dist:desktop:win:x64 --build-version $version --output-dir "$env:GITHUB_WORKSPACE\output"
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            - name: Collect installer and provenance
+              shell: pwsh
+              env:
+                  UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+                  UPSTREAM_REPO: ${{ needs.check.outputs.repository }}
+              run: |
+                  $files = @(Get-ChildItem output -File -Filter *.exe)
+                  if ($files.Count -ne 1) { throw 'Expected exactly one NSIS executable' }
+                  New-Item -ItemType Directory -Force artifacts | Out-Null
+                  Copy-Item $files[0].FullName artifacts/M3-Code-Setup.exe
+                  $hash = (Get-FileHash artifacts/M3-Code-Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+                  $manifest = [ordered]@{
+                      schema = 1
+                      version = "1.0.$env:GITHUB_RUN_NUMBER"
+                      sequence = [long]$env:GITHUB_RUN_NUMBER
+                      upstream = $env:UPSTREAM_REPO
+                      commit = $env:UPSTREAM_SHA
+                      builderCommit = $env:GITHUB_SHA
+                      asset = 'M3-Code-Setup.exe'
+                      sha256 = $hash
+                      size = (Get-Item artifacts/M3-Code-Setup.exe).Length
+                  }
+                  $manifest | ConvertTo-Json | Set-Content artifacts/build-info.json -Encoding utf8
+                  "$hash  M3-Code-Setup.exe" | Set-Content artifacts/SHA256SUMS.txt -Encoding ascii
+                  Copy-Item upstream/LICENSE artifacts/UPSTREAM-LICENSE.txt
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: windows-x64
+                  path: artifacts/
+                  if-no-files-found: error
+                  retention-days: 7
+
+    publish:
+        needs: [check, build]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  name: windows-x64
+                  path: artifacts
+            - name: Validate and publish
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ needs.check.outputs.tag }}
+                  UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+                  UPSTREAM_REPO: ${{ needs.check.outputs.repository }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  cd artifacts
+                  sha256sum -c SHA256SUMS.txt
+                  jq -e --arg sha "$UPSTREAM_SHA" --arg repo "$UPSTREAM_REPO" --arg builder "$GITHUB_SHA" \
+                      '.commit == $sha and .upstream == $repo and .builderCommit == $builder and .asset == "M3-Code-Setup.exe"' build-info.json
+                  test "$(jq -r .sha256 build-info.json)" = "$(sha256sum M3-Code-Setup.exe | cut -d' ' -f1)"
+                  gh release create "$TAG" M3-Code-Setup.exe build-info.json SHA256SUMS.txt UPSTREAM-LICENSE.txt \
+                      --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+                      --title "M3 Code Windows 1.0.$GITHUB_RUN_NUMBER" \
+                      --notes "Unofficial unsigned build. Source: https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA. Builder: $GITHUB_SHA. Review before installing."
