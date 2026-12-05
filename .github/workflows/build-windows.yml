@@ -60,13 +60,24 @@ jobs:
                   path: control
                   persist-credentials: false
             - run: git config --global core.longpaths true
-            - uses: actions/checkout@v6
-              with:
-                  repository: ${{ needs.check.outputs.repository }}
-                  ref: ${{ needs.check.outputs.sha }}
-                  path: upstream
-                  persist-credentials: false
-                  fetch-depth: 0
+            # Upstream contains gitlinks without .gitmodules entries. checkout@v6
+            # traverses them while removing credentials and fails after checkout.
+            # Fetch the public source directly without giving it any credentials.
+            - name: Check out upstream commit
+              shell: pwsh
+              env:
+                  UPSTREAM_REPO: ${{ needs.check.outputs.repository }}
+                  UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+              run: |
+                  git init upstream
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  git -C upstream remote add origin "https://github.com/$env:UPSTREAM_REPO.git"
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  git -C upstream fetch --no-tags --depth=1 origin $env:UPSTREAM_SHA
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  git -C upstream checkout --detach FETCH_HEAD
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  if ((git -C upstream rev-parse HEAD) -ne $env:UPSTREAM_SHA) { throw 'Upstream commit mismatch' }
             - uses: actions/setup-python@v6
               with:
                   python-version: '3.12'
