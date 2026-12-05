@@ -41,7 +41,16 @@ try {
     New-Item -ItemType Directory -Path $temp | Out-Null
     $exe = Join-Path $temp 'M3-Code-Setup.exe'
     Invoke-WebRequest -UseBasicParsing -Uri $installerAsset[0].browser_download_url -OutFile $exe -TimeoutSec 1800
-    if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $manifest.sha256 -or (Get-Item $exe).Length -ne [long]$manifest.size) {
+    # Do not depend on PowerShell module autoloading in a scheduled session.
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($exe)
+    try {
+        $actualHash = ([BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha256.Dispose()
+    }
+    if ($actualHash -ne $manifest.sha256 -or (Get-Item $exe).Length -ne [long]$manifest.size) {
         throw 'Installer integrity check failed'
     }
     # Check common process names and command lines; cannot prove all writers are stopped.
