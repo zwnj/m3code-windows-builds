@@ -4,7 +4,7 @@
 
 [![Build status](https://github.com/zwnj/m3code-windows-builds/actions/workflows/build-windows.yml/badge.svg)](https://github.com/zwnj/m3code-windows-builds/actions/workflows/build-windows.yml) · [最新配布](https://github.com/zwnj/m3code-windows-builds/releases/latest) · [上流 main](https://github.com/MiaAI-Lab/m3code/commits/main/)
 
-追従状況は Actions の最新実行の Summary を参照。上流バージョン、コミット、最新配布タグ、ビルド要否と理由を毎回記録する。上流コミットが新しくなったときにだけビルドし、既に配布したコミットはビルダー側の変更だけでは再配布しない。成功バッジは追従そのものを保証しない。
+追従状況は Actions の最新実行の Summary を参照。上流バージョン、コミット、最新配布タグ、ビルド要否と理由を毎回記録する。上流コミットかビルダーが変わった場合にビルドする。成功バッジは追従そのものを保証しない。
 
 ## 1. GitHub に登録
 
@@ -20,7 +20,7 @@ git push -u origin main
 
 YOUR_NAME を自分の名前に置換。GitHub Actions の実行を許可し、Actions → Build M3 Code Windows x64 → Run workflow を実行する。認証情報やローカルの `.m3code` は絶対にコミットしない。公開リポジトリの標準 runner は通常無料、private は課金枠を確認。定期実行は遅延・停止される場合がある。
 
-初回はログを確認し、Releases に `M3-Code-Setup.exe`, `build-info.json`, `SHA256SUMS.txt`, `UPSTREAM-LICENSE.txt` があることを確認。アプリ本体のバージョンは上流の `apps/desktop/package.json` から取得する。Release 名には上流バージョンと短縮コミット SHA を表示する。既存 updater との互換性のため manifest の `version` は `1.0.<run_number>` のままとし、実際のアプリバージョンは `upstreamVersion`、更新順序は `sequence`、元のソースは `commit` で追跡する。インストーラーの固定ファイル名も維持する。再実行で同じ上流コミットを重複配布しない。ワークフローの名前や履歴をリセットする場合は単調増加性を維持すること。
+初回はログを確認し、Releases に `M3-Code-Setup.exe`, `build-info.json`, `SHA256SUMS.txt`, `UPSTREAM-LICENSE.txt` があることを確認。アプリ本体のバージョンは上流の `apps/desktop/package.json` から取得する。Release 名には上流バージョンと短縮コミット SHA を表示する。既存 updater との互換性のため manifest の `version` は `1.0.<run_number>` のままとし、実際のアプリバージョンは `upstreamVersion`、更新順序は `sequence`、元のソースは `commit` で追跡する。インストーラーの固定ファイル名も維持する。上流コミットとビルダーが同じ配布タグの再実行はスキップする。ワークフローの名前や履歴をリセットする場合は単調増加性を維持すること。
 
 ## 2. Windows 更新クライアント
 
