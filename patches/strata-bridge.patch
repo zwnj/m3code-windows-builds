@@ -685,7 +685,7 @@ index faf953e1..a94d5e11 100644
            inferenceServers
              .refresh(input.id)
 diff --git a/apps/web/src/components/M3PluginSlotHost.tsx b/apps/web/src/components/M3PluginSlotHost.tsx
-index be404b4b..8b0040d4 100644
+index be404b4b..385c2ccb 100644
 --- a/apps/web/src/components/M3PluginSlotHost.tsx
 +++ b/apps/web/src/components/M3PluginSlotHost.tsx
 @@ -1,8 +1,18 @@
@@ -707,7 +707,27 @@ index be404b4b..8b0040d4 100644
  
  type M3PluginSlot = "sidebar-tab" | "right-panel" | "thread-toolbar" | "modal";
  
-@@ -77,13 +87,62 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
+@@ -41,7 +51,9 @@ interface BridgeCommandMessage {
+     | "prompt:inject"
+     | "file:open"
+     | "toast:show"
+-    | "plugins:list";
++    | "plugins:list"
++    | "plugin:modal:open"
++    | "plugin:modal:close";
+   readonly payload?: Record<string, unknown>;
+ }
+ 
+@@ -52,6 +64,8 @@ const VALID_COMMANDS = new Set([
+   "file:open",
+   "toast:show",
+   "plugins:list",
++  "plugin:modal:open",
++  "plugin:modal:close",
+ ]);
+ 
+ function isBridgeCommand(value: unknown): value is BridgeCommandMessage {
+@@ -77,13 +91,62 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
    };
  }
  
@@ -771,7 +791,7 @@ index be404b4b..8b0040d4 100644
    const [plugins, setPlugins] = useState<ReadonlyArray<M3PluginRecord>>([]);
    const [pluginsDir, setPluginsDir] = useState<string>("~/.m3/plugins");
    const [managerOpen, setManagerOpen] = useState(false);
-@@ -94,18 +153,47 @@ export function M3PluginSlotHost() {
+@@ -94,18 +157,47 @@ export function M3PluginSlotHost() {
    const [installLink, setInstallLink] = useState(false);
    const [busy, setBusy] = useState(false);
    const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -824,7 +844,7 @@ index be404b4b..8b0040d4 100644
      }
    };
  
-@@ -114,14 +202,19 @@ export function M3PluginSlotHost() {
+@@ -114,14 +206,19 @@ export function M3PluginSlotHost() {
      let cancelled = false;
      void (async () => {
        try {
@@ -848,7 +868,7 @@ index be404b4b..8b0040d4 100644
        }
      })();
      return () => {
-@@ -129,27 +222,101 @@ export function M3PluginSlotHost() {
+@@ -129,27 +226,101 @@ export function M3PluginSlotHost() {
      };
    }, []);
  
@@ -963,7 +983,25 @@ index be404b4b..8b0040d4 100644
        const reply = (
          outcome:
            | { readonly ok: true; readonly result?: unknown }
-@@ -174,6 +341,21 @@ export function M3PluginSlotHost() {
+@@ -168,12 +339,39 @@ export function M3PluginSlotHost() {
+       };
+ 
+       switch (msg.command) {
++        case "plugin:modal:open":
++          if (!sourcePlugin?.enabled || !sourcePlugin.manifest.slots.includes("modal")) {
++            reply({ ok: false, error: "This plugin does not have an enabled modal slot." });
++          } else {
++            setActiveModalPluginId(sourcePlugin.manifest.id);
++            reply({ ok: true });
++          }
++          break;
++        case "plugin:modal:close":
++          if (activeModalPluginId === msg.pluginId) setActiveModalPluginId(null);
++          reply({ ok: true });
++          break;
+         case "plugin:ready":
+           reply({
+             ok: true,
              result: {
                url: window.location.href,
                pathname: window.location.pathname,
@@ -985,7 +1023,7 @@ index be404b4b..8b0040d4 100644
              },
            });
            break;
-@@ -204,7 +386,16 @@ export function M3PluginSlotHost() {
+@@ -204,7 +402,17 @@ export function M3PluginSlotHost() {
  
      window.addEventListener("message", handleMessage);
      return () => window.removeEventListener("message", handleMessage);
@@ -996,6 +1034,7 @@ index be404b4b..8b0040d4 100644
 +    currentThread?.modelSelection.model,
 +    currentThread?.providerInstanceId,
 +    inferenceProgress,
++    activeModalPluginId,
 +    plugins,
 +    threadRef?.environmentId,
 +    threadRef?.threadId,
@@ -1003,7 +1042,7 @@ index be404b4b..8b0040d4 100644
  
    const activePlugins = plugins.filter((p) => p.enabled && p.entryUrl !== null);
    const pluginsForSlot = (slot: M3PluginSlot) =>
-@@ -219,9 +410,10 @@ export function M3PluginSlotHost() {
+@@ -219,9 +427,10 @@ export function M3PluginSlotHost() {
    const activeTabPlugin = sidebarTabPlugins.find((p) => p.manifest.id === activeTabPluginId);
    const activeModalPlugin = modalPlugins.find((p) => p.manifest.id === activeModalPluginId);
  
@@ -1017,7 +1056,7 @@ index be404b4b..8b0040d4 100644
    };
  
    const handleInstall = async () => {
-@@ -229,21 +421,21 @@ export function M3PluginSlotHost() {
+@@ -229,21 +438,21 @@ export function M3PluginSlotHost() {
      if (!source) return;
      setBusy(true);
      try {
@@ -1045,7 +1084,7 @@ index be404b4b..8b0040d4 100644
      }
      setBusy(false);
    };
-@@ -251,47 +443,65 @@ export function M3PluginSlotHost() {
+@@ -251,47 +460,65 @@ export function M3PluginSlotHost() {
    const handleToggle = async (pluginId: string, enabled: boolean) => {
      setBusy(true);
      try {
@@ -1126,7 +1165,7 @@ index be404b4b..8b0040d4 100644
    };
  
    return (
-@@ -333,9 +543,9 @@ export function M3PluginSlotHost() {
+@@ -333,9 +560,9 @@ export function M3PluginSlotHost() {
            {toolbarPlugins.map((plugin) => (
              <iframe
                key={plugin.manifest.id}
@@ -1138,7 +1177,7 @@ index be404b4b..8b0040d4 100644
                sandbox="allow-scripts allow-forms allow-same-origin"
                style={{
                  height: 32,
-@@ -390,9 +600,9 @@ export function M3PluginSlotHost() {
+@@ -390,9 +617,9 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -1150,7 +1189,7 @@ index be404b4b..8b0040d4 100644
              sandbox="allow-scripts allow-forms allow-same-origin"
              style={{ flex: 1, width: "100%", border: 0 }}
            />
-@@ -436,7 +646,7 @@ export function M3PluginSlotHost() {
+@@ -436,7 +663,7 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -1159,16 +1198,19 @@ index be404b4b..8b0040d4 100644
              title={activeTabPlugin.manifest.name}
              src={activeTabPlugin.entryUrl}
              sandbox="allow-scripts allow-forms allow-same-origin"
-@@ -494,7 +704,7 @@ export function M3PluginSlotHost() {
+@@ -494,9 +721,9 @@ export function M3PluginSlotHost() {
                </button>
              </div>
              <iframe
 -              ref={registerIframe(activeModalPlugin.manifest.id)}
 +              ref={registerIframe(activeModalPlugin.manifest.id, "modal")}
                title={activeModalPlugin.manifest.name}
-               src={activeModalPlugin.entryUrl}
+-              src={activeModalPlugin.entryUrl}
++              src={slotEntryUrl(activeModalPlugin.entryUrl, "modal")}
                sandbox="allow-scripts allow-forms allow-same-origin"
-@@ -610,6 +820,15 @@ export function M3PluginSlotHost() {
+               style={{ flex: 1, width: "100%", border: 0 }}
+             />
+@@ -610,6 +837,15 @@ export function M3PluginSlotHost() {
                </button>
              </div>
  
@@ -1806,7 +1848,7 @@ index a9784d60..419eae92 100644
    );
  }
 diff --git a/m3/plugin-host/PluginHostManager.test.ts b/m3/plugin-host/PluginHostManager.test.ts
-index 22a0f004..3e226b1d 100644
+index 22a0f004..a7b87fab 100644
 --- a/m3/plugin-host/PluginHostManager.test.ts
 +++ b/m3/plugin-host/PluginHostManager.test.ts
 @@ -12,9 +12,25 @@ import {
@@ -1835,7 +1877,24 @@ index 22a0f004..3e226b1d 100644
    it("validates static and sidecar plugin.json manifests and rejects path traversal", () => {
      const validStatic = validatePluginManifest({
        id: "prompt-dashboard",
-@@ -136,12 +152,26 @@ http.createServer((req, res) => {
+@@ -74,6 +90,16 @@ describe("m3/plugin-host", () => {
+       }),
+       false,
+     );
++    assert.strictEqual(
++      isM3BridgeCommandMessage({
++        version: 1,
++        type: "m3:command",
++        id: "cmd_modal",
++        pluginId: "strata-bridge",
++        command: "plugin:modal:open",
++      }),
++      true,
++    );
+ 
+     const res = createBridgeResponse("cmd_1", { ok: true, result: { threadId: "t1" } });
+     assert.strictEqual(res.ok, true);
+@@ -136,12 +162,26 @@ http.createServer((req, res) => {
        const dashboard = listed.plugins.find((p) => p.manifest.id === "dashboard");
        assert.isDefined(dashboard);
        assert.strictEqual(dashboard.status, "active");
@@ -1863,7 +1922,7 @@ index 22a0f004..3e226b1d 100644
  
        const traversalAsset = await manager.resolveStaticAsset("dashboard", "../../etc/passwd");
        assert.isNull(traversalAsset);
-@@ -151,6 +181,37 @@ http.createServer((req, res) => {
+@@ -151,6 +191,37 @@ http.createServer((req, res) => {
        assert.isDefined(sidecar);
        assert.strictEqual(sidecar.status, "active");
        assert.isNotNull(sidecar.sidecarPort);
@@ -1901,7 +1960,7 @@ index 22a0f004..3e226b1d 100644
  
        const healthRes = await fetch(`http://127.0.0.1:${sidecar.sidecarPort}/health`);
        assert.strictEqual(healthRes.status, 200);
-@@ -163,6 +224,7 @@ http.createServer((req, res) => {
+@@ -163,6 +234,7 @@ http.createServer((req, res) => {
        assert.strictEqual(disabled.enabled, false);
        assert.strictEqual(disabled.status, "disabled");
        assert.isNull(manager.getSidecarPort("sidecar-demo"));
@@ -1909,6 +1968,30 @@ index 22a0f004..3e226b1d 100644
      } finally {
        await manager.shutdown();
        await NodeFSP.rm(tmpDir, { recursive: true, force: true });
+diff --git a/m3/plugin-host/bridgeProtocol.ts b/m3/plugin-host/bridgeProtocol.ts
+index a9a8c8d7..59c17eab 100644
+--- a/m3/plugin-host/bridgeProtocol.ts
++++ b/m3/plugin-host/bridgeProtocol.ts
+@@ -7,7 +7,9 @@ export type M3BridgeCommandName =
+   | "prompt:inject"
+   | "file:open"
+   | "toast:show"
+-  | "plugins:list";
++  | "plugins:list"
++  | "plugin:modal:open"
++  | "plugin:modal:close";
+ 
+ export interface M3BridgeEventMessage {
+   readonly version: typeof M3_PLUGIN_BRIDGE_VERSION;
+@@ -47,6 +49,8 @@ const VALID_COMMANDS: ReadonlySet<string> = new Set<M3BridgeCommandName>([
+   "file:open",
+   "toast:show",
+   "plugins:list",
++  "plugin:modal:open",
++  "plugin:modal:close",
+ ]);
+ 
+ function isObject(value: unknown): value is Record<string, unknown> {
 diff --git a/m3/plugin-host/manifest.ts b/m3/plugin-host/manifest.ts
 index 5dc348af..d0fe5d7d 100644
 --- a/m3/plugin-host/manifest.ts
@@ -1921,6 +2004,23 @@ index 5dc348af..d0fe5d7d 100644
    "agent:spawned",
    "agent:status",
    "message:sent",
+diff --git a/m3/plugin-host/sdk/m3-plugin-sdk.ts b/m3/plugin-host/sdk/m3-plugin-sdk.ts
+index 37c9902f..34b7381d 100644
+--- a/m3/plugin-host/sdk/m3-plugin-sdk.ts
++++ b/m3/plugin-host/sdk/m3-plugin-sdk.ts
+@@ -86,6 +86,12 @@ export const M3_PLUGIN_SDK_SOURCE = `(function () {
+     ready: function () {
+       return sendCommand("plugin:ready", {});
+     },
++    openModal: function () {
++      return sendCommand("plugin:modal:open", {});
++    },
++    closeModal: function () {
++      return sendCommand("plugin:modal:close", {});
++    },
+   };
+ 
+   sendCommand("plugin:ready", {}).catch(function () {});
 diff --git a/m3/plugin-host/server/PluginHostManager.ts b/m3/plugin-host/server/PluginHostManager.ts
 index df93faf3..1cfe515f 100644
 --- a/m3/plugin-host/server/PluginHostManager.ts
@@ -2114,7 +2214,7 @@ index 00000000..4cb198ee
 +.env.*
 diff --git a/m3code-strata-bridge/README.md b/m3code-strata-bridge/README.md
 new file mode 100644
-index 00000000..4b786898
+index 00000000..0ab8873f
 --- /dev/null
 +++ b/m3code-strata-bridge/README.md
 @@ -0,0 +1,94 @@
@@ -2166,9 +2266,9 @@ index 00000000..4b786898
 +
 +### 3. プラグインをインストールして有効にする
 +
-+ビルド済みM3を起動し、**Settings → Plugins**から、このフォルダ `m3code-strata-bridge` をローカルプラグインとして追加して有効にしてください。
++ビルド済みM3を起動し、**Settings → Plugins**から、このフォルダ `m3code-strata-bridge` をローカルプラグインとして追加して有効にしてください。v0.1.0がすでに入っている場合は、いったん削除してこの更新済みフォルダから入れ直してください。速度は上部のtoolbarに小さく表示されます。設定はtoolbarの歯車から必要なときだけモーダルで開きます。右パネルは使いません。
 +
-+プラグインの右パネルを開き、Inference Server IDとモデルIDを確認してください。Strata用スレッドに表示されるprovider instance IDを設定して保存します。IDが一致しないスレッドでは速度を表示しません。
++設定モーダルでInference Server IDとモデルIDを確認してください。provider instance IDは必要なら入力します。モデルIDとServer IDが一致しないスレッドでは速度を表示しません。
 +
 +### 4. M3にInference Serverを登録する
 +
@@ -3097,13 +3197,13 @@ index 00000000..9a194482
 ++});
 diff --git a/m3code-strata-bridge/package.json b/m3code-strata-bridge/package.json
 new file mode 100644
-index 00000000..9fe27fdd
+index 00000000..afc8f322
 --- /dev/null
 +++ b/m3code-strata-bridge/package.json
 @@ -0,0 +1,9 @@
 +{
 +    "name": "m3code-strata-bridge",
-+    "version": "0.1.0",
++    "version": "0.2.0",
 +    "private": true,
 +    "type": "module",
 +    "scripts": {
@@ -3112,14 +3212,14 @@ index 00000000..9fe27fdd
 +}
 diff --git a/m3code-strata-bridge/plugin.json b/m3code-strata-bridge/plugin.json
 new file mode 100644
-index 00000000..5d72ea28
+index 00000000..37795ec3
 --- /dev/null
 +++ b/m3code-strata-bridge/plugin.json
 @@ -0,0 +1,15 @@
 +{
 +    "id": "m3code-strata-bridge",
 +    "name": "Strata-friend Bridge",
-+    "version": "0.1.0",
++    "version": "0.2.0",
 +    "description": "Cloudflare Access proxy and per-thread inference speed for Strata-friend.",
 +    "author": "Local",
 +    "runtime": {
@@ -3128,15 +3228,15 @@ index 00000000..5d72ea28
 +        "args": ["src/server.js"],
 +        "healthPath": "/health"
 +    },
-+    "slots": ["thread-toolbar", "right-panel"],
++    "slots": ["thread-toolbar", "modal"],
 +    "subscriptions": ["thread:selected", "inference:progress"]
 +}
 diff --git a/m3code-strata-bridge/src/app.js b/m3code-strata-bridge/src/app.js
 new file mode 100644
-index 00000000..3c821a4f
+index 00000000..d01794f9
 --- /dev/null
 +++ b/m3code-strata-bridge/src/app.js
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,161 @@
 +import { selectThreadMetrics } from "./metrics.js";
 +import { SpeedMeter } from "./speed-meter.js";
 +
@@ -3241,7 +3341,7 @@ index 00000000..3c821a4f
 +    document.body.dataset.slot = slot;
 +    const settingsButton = document.querySelector("#settings-button");
 +    settingsButton.hidden = slot !== "thread-toolbar";
-+    settingsElement.hidden = slot === "thread-toolbar";
++    settingsElement.hidden = slot !== "modal";
 +    loadSettings();
 +    refreshTheme();
 +    try {
@@ -3263,6 +3363,7 @@ index 00000000..3c821a4f
 +        proxyStatus = "Proxy configuration unavailable";
 +    }
 +    document.querySelector("#proxy-status").textContent = proxyStatus;
++    settingsButton.title = proxyStatus;
 +
 +    M3Plugin.on("thread:selected", showThread);
 +    M3Plugin.on("inference:progress", updateProgress);
@@ -3283,7 +3384,7 @@ index 00000000..3c821a4f
 +}
 +
 +document.querySelector("#settings-button").addEventListener("click", () => {
-+    settingsElement.hidden = !settingsElement.hidden;
++    void M3Plugin.openModal().catch(() => {});
 +});
 +document.querySelector("#save").addEventListener("click", () => {
 +    config = {
@@ -3292,7 +3393,7 @@ index 00000000..3c821a4f
 +        providerInstanceId: document.querySelector("#provider-id").value.trim(),
 +    };
 +    localStorage.setItem(storageKey, JSON.stringify(config));
-+    settingsElement.hidden = true;
++    if (slot === "modal") void M3Plugin.closeModal().catch(() => {});
 +    render();
 +});
 +
@@ -3685,10 +3786,10 @@ index 00000000..fedefd54
 +}
 diff --git a/m3code-strata-bridge/style.css b/m3code-strata-bridge/style.css
 new file mode 100644
-index 00000000..aff81d5a
+index 00000000..020f2b2c
 --- /dev/null
 +++ b/m3code-strata-bridge/style.css
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,121 @@
 +:root {
 +    color-scheme: light dark;
 +    font: 12px/1.2 system-ui, sans-serif;
@@ -3775,12 +3876,11 @@ index 00000000..aff81d5a
 +    display: none;
 +}
 +
-+body[data-slot="right-panel"] #toolbar {
-+    height: 42px;
-+    font-size: 14px;
++body[data-slot="modal"] #toolbar {
++    display: none;
 +}
 +
-+body[data-slot="right-panel"] #settings {
++body[data-slot="modal"] #settings {
 +    position: static;
 +    width: auto;
 +    margin-top: 12px;
@@ -3965,10 +4065,10 @@ index 00000000..37765e45
 +});
 diff --git a/m3code-strata-bridge/tests/manifest.test.js b/m3code-strata-bridge/tests/manifest.test.js
 new file mode 100644
-index 00000000..5262979a
+index 00000000..c4a363dd
 --- /dev/null
 +++ b/m3code-strata-bridge/tests/manifest.test.js
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,26 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { readFile } from "node:fs/promises";
@@ -3979,10 +4079,12 @@ index 00000000..5262979a
 +test("plugin.json is valid and declares a toolbar sidecar", async () => {
 +    const manifest = JSON.parse(await readFile(new URL("../plugin.json", import.meta.url), "utf8"));
 +    assert.equal(manifest.id, "m3code-strata-bridge");
++    assert.equal(manifest.version, "0.2.0");
 +    assert.equal(manifest.runtime.type, "sidecar");
 +    assert.equal(manifest.runtime.command, "node");
 +    assert.ok(manifest.slots.includes("thread-toolbar"));
-+    assert.ok(manifest.slots.includes("right-panel"));
++    assert.ok(manifest.slots.includes("modal"));
++    assert.ok(!manifest.slots.includes("right-panel"));
 +});
 +
 +test("disabling the plugin closes both listeners and aborts active upstream work", async () => {
