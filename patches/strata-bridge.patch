@@ -265,6 +265,78 @@ index 00000000..ce0ecf06
 +      .map(({ threadId: _threadId, answerSamples: _answerSamples, ...snapshot }) => snapshot);
 +  }
 +}
+diff --git a/apps/server/src/m3PluginRoute.test.ts b/apps/server/src/m3PluginRoute.test.ts
+index 9464a5ea..9d735497 100644
+--- a/apps/server/src/m3PluginRoute.test.ts
++++ b/apps/server/src/m3PluginRoute.test.ts
+@@ -13,6 +13,7 @@ import { afterEach, expect, it } from "vite-plus/test";
+ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+ import * as ServerConfig from "./config.ts";
+ import * as M3PluginRoute from "./m3PluginRoute.ts";
++import { PluginHostManager } from "../../../m3/plugin-host/server/PluginHostManager.ts";
+ 
+ const disposers: Array<() => Promise<void>> = [];
+ afterEach(async () => {
+@@ -63,3 +64,19 @@ it("lists plugins for a session that may maintain the environment", async () =>
+   const response = await handler(new Request("http://t3.test/api/m3-plugins"));
+   expect(response.status).toBe(200);
+ });
++
++it("allows only ticketed GET and HEAD requests for the matching plugin iframe", () => {
++  const manager = new PluginHostManager();
++  const ticket = manager.issueFrameTicket("m3code-strata-bridge");
++  const path = `/api/m3-plugins/sidecar/m3code-strata-bridge/${ticket}/src/app.js`;
++  expect(M3PluginRoute.hasM3PluginFrameTicket(manager, "GET", path)).toBe(true);
++  expect(M3PluginRoute.hasM3PluginFrameTicket(manager, "HEAD", path)).toBe(true);
++  expect(M3PluginRoute.hasM3PluginFrameTicket(manager, "POST", path)).toBe(false);
++  expect(
++    M3PluginRoute.hasM3PluginFrameTicket(
++      manager,
++      "GET",
++      `/api/m3-plugins/sidecar/another-plugin/${ticket}/src/app.js`,
++    ),
++  ).toBe(false);
++});
+diff --git a/apps/server/src/m3PluginRoute.ts b/apps/server/src/m3PluginRoute.ts
+index b1d39f72..13e65c46 100644
+--- a/apps/server/src/m3PluginRoute.ts
++++ b/apps/server/src/m3PluginRoute.ts
+@@ -8,6 +8,23 @@ import { PluginHostManager } from "../../../m3/plugin-host/server/PluginHostMana
+ import { authenticateMediaRequest } from "./auth/http.ts";
+ import * as ServerConfig from "./config.ts";
+ 
++export function hasM3PluginFrameTicket(
++  manager: PluginHostManager,
++  method: string,
++  url: string,
++): boolean {
++  if (method !== "GET" && method !== "HEAD") return false;
++  const match = new URL(url, "http://localhost").pathname.match(
++    /^\/api\/m3-plugins\/(?:sidecar|static)\/([^/]+)\/([A-Za-z0-9_-]+)(?:\/|$)/,
++  );
++  if (!match) return false;
++  try {
++    return manager.hasFrameTicket(decodeURIComponent(match[1]!), match[2]!);
++  } catch {
++    return false;
++  }
++}
++
+ /**
+  * Thin Effect HttpRouter bridge to the standalone `m3/plugin-host` server.
+  * Kept in its own file so upstream `apps/server/src/server.ts` only needs one line.
+@@ -19,8 +36,10 @@ export const routeLayer = Layer.unwrap(
+ 
+     const handler = Effect.fn("M3PluginRoute.handle")(function* () {
+       // Plugins install from git and run sidecar processes on the host, so they need admin rights.
+-      yield* authenticateMediaRequest(AuthEnvironmentMaintainScope);
+       const request = yield* HttpServerRequest.HttpServerRequest;
++      if (!hasM3PluginFrameTicket(manager, request.method, request.url)) {
++        yield* authenticateMediaRequest(AuthEnvironmentMaintainScope);
++      }
+       const hasBody = request.method !== "GET" && request.method !== "HEAD";
+       const rawBytes = hasBody
+         ? new Uint8Array(
 diff --git a/apps/server/src/persistence/InferenceRequests.ts b/apps/server/src/persistence/InferenceRequests.ts
 index 509905ba..9cb817dc 100644
 --- a/apps/server/src/persistence/InferenceRequests.ts
@@ -443,10 +515,10 @@ index faf953e1..a94d5e11 100644
            inferenceServers
              .refresh(input.id)
 diff --git a/apps/web/src/components/M3PluginSlotHost.tsx b/apps/web/src/components/M3PluginSlotHost.tsx
-index be404b4b..7a3cf0fe 100644
+index be404b4b..8b0040d4 100644
 --- a/apps/web/src/components/M3PluginSlotHost.tsx
 +++ b/apps/web/src/components/M3PluginSlotHost.tsx
-@@ -1,8 +1,17 @@
+@@ -1,8 +1,18 @@
  import { T, Var, useGT } from "gt-react";
 +import type { InferenceThreadProgressResult, ScopedThreadRef } from "@t3tools/contracts";
 +import * as Option from "effect/Option";
@@ -455,6 +527,7 @@ index be404b4b..7a3cf0fe 100644
 +import { serverEnvironment } from "../state/server";
 +import { useEnvironmentThread } from "../state/threads";
 +import { fetchPrimaryEnvironmentApi } from "../environments/primary/apiFetch";
++import { resolvePrimaryEnvironmentHttpUrl } from "../environments/primary/target";
 +import { useAtomCommand } from "../state/use-atom-command";
 +
  const M3_PLUGIN_BRIDGE_VERSION = 1 as const;
@@ -464,7 +537,7 @@ index be404b4b..7a3cf0fe 100644
  
  type M3PluginSlot = "sidebar-tab" | "right-panel" | "thread-toolbar" | "modal";
  
-@@ -77,13 +86,62 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
+@@ -77,13 +87,62 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
    };
  }
  
@@ -497,7 +570,7 @@ index be404b4b..7a3cf0fe 100644
 +}
 +
 +function slotEntryUrl(entryUrl: string, slot: M3PluginSlot): string {
-+  const url = new URL(entryUrl, window.location.href);
++  const url = new URL(entryUrl, resolvePrimaryEnvironmentHttpUrl("/"));
 +  url.searchParams.set("m3_plugin_slot", slot);
 +  return url.toString();
 +}
@@ -528,7 +601,7 @@ index be404b4b..7a3cf0fe 100644
    const [plugins, setPlugins] = useState<ReadonlyArray<M3PluginRecord>>([]);
    const [pluginsDir, setPluginsDir] = useState<string>("~/.m3/plugins");
    const [managerOpen, setManagerOpen] = useState(false);
-@@ -94,18 +152,47 @@ export function M3PluginSlotHost() {
+@@ -94,18 +153,47 @@ export function M3PluginSlotHost() {
    const [installLink, setInstallLink] = useState(false);
    const [busy, setBusy] = useState(false);
    const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -581,7 +654,7 @@ index be404b4b..7a3cf0fe 100644
      }
    };
  
-@@ -114,14 +201,19 @@ export function M3PluginSlotHost() {
+@@ -114,14 +202,19 @@ export function M3PluginSlotHost() {
      let cancelled = false;
      void (async () => {
        try {
@@ -605,7 +678,7 @@ index be404b4b..7a3cf0fe 100644
        }
      })();
      return () => {
-@@ -129,27 +221,101 @@ export function M3PluginSlotHost() {
+@@ -129,27 +222,101 @@ export function M3PluginSlotHost() {
      };
    }, []);
  
@@ -720,7 +793,7 @@ index be404b4b..7a3cf0fe 100644
        const reply = (
          outcome:
            | { readonly ok: true; readonly result?: unknown }
-@@ -174,6 +340,21 @@ export function M3PluginSlotHost() {
+@@ -174,6 +341,21 @@ export function M3PluginSlotHost() {
              result: {
                url: window.location.href,
                pathname: window.location.pathname,
@@ -742,7 +815,7 @@ index be404b4b..7a3cf0fe 100644
              },
            });
            break;
-@@ -204,7 +385,16 @@ export function M3PluginSlotHost() {
+@@ -204,7 +386,16 @@ export function M3PluginSlotHost() {
  
      window.addEventListener("message", handleMessage);
      return () => window.removeEventListener("message", handleMessage);
@@ -760,7 +833,7 @@ index be404b4b..7a3cf0fe 100644
  
    const activePlugins = plugins.filter((p) => p.enabled && p.entryUrl !== null);
    const pluginsForSlot = (slot: M3PluginSlot) =>
-@@ -219,9 +409,10 @@ export function M3PluginSlotHost() {
+@@ -219,9 +410,10 @@ export function M3PluginSlotHost() {
    const activeTabPlugin = sidebarTabPlugins.find((p) => p.manifest.id === activeTabPluginId);
    const activeModalPlugin = modalPlugins.find((p) => p.manifest.id === activeModalPluginId);
  
@@ -774,7 +847,7 @@ index be404b4b..7a3cf0fe 100644
    };
  
    const handleInstall = async () => {
-@@ -229,21 +420,21 @@ export function M3PluginSlotHost() {
+@@ -229,21 +421,21 @@ export function M3PluginSlotHost() {
      if (!source) return;
      setBusy(true);
      try {
@@ -802,7 +875,7 @@ index be404b4b..7a3cf0fe 100644
      }
      setBusy(false);
    };
-@@ -251,47 +442,65 @@ export function M3PluginSlotHost() {
+@@ -251,47 +443,65 @@ export function M3PluginSlotHost() {
    const handleToggle = async (pluginId: string, enabled: boolean) => {
      setBusy(true);
      try {
@@ -883,7 +956,7 @@ index be404b4b..7a3cf0fe 100644
    };
  
    return (
-@@ -333,9 +542,9 @@ export function M3PluginSlotHost() {
+@@ -333,9 +543,9 @@ export function M3PluginSlotHost() {
            {toolbarPlugins.map((plugin) => (
              <iframe
                key={plugin.manifest.id}
@@ -895,7 +968,7 @@ index be404b4b..7a3cf0fe 100644
                sandbox="allow-scripts allow-forms allow-same-origin"
                style={{
                  height: 32,
-@@ -390,9 +599,9 @@ export function M3PluginSlotHost() {
+@@ -390,9 +600,9 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -907,7 +980,7 @@ index be404b4b..7a3cf0fe 100644
              sandbox="allow-scripts allow-forms allow-same-origin"
              style={{ flex: 1, width: "100%", border: 0 }}
            />
-@@ -436,7 +645,7 @@ export function M3PluginSlotHost() {
+@@ -436,7 +646,7 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -916,7 +989,7 @@ index be404b4b..7a3cf0fe 100644
              title={activeTabPlugin.manifest.name}
              src={activeTabPlugin.entryUrl}
              sandbox="allow-scripts allow-forms allow-same-origin"
-@@ -494,7 +703,7 @@ export function M3PluginSlotHost() {
+@@ -494,7 +704,7 @@ export function M3PluginSlotHost() {
                </button>
              </div>
              <iframe
@@ -925,7 +998,7 @@ index be404b4b..7a3cf0fe 100644
                title={activeModalPlugin.manifest.name}
                src={activeModalPlugin.entryUrl}
                sandbox="allow-scripts allow-forms allow-same-origin"
-@@ -610,6 +819,15 @@ export function M3PluginSlotHost() {
+@@ -610,6 +820,15 @@ export function M3PluginSlotHost() {
                </button>
              </div>
  
@@ -1562,6 +1635,92 @@ index a9784d60..419eae92 100644
      </>
    );
  }
+diff --git a/m3/plugin-host/PluginHostManager.test.ts b/m3/plugin-host/PluginHostManager.test.ts
+index 22a0f004..c4b5b9d5 100644
+--- a/m3/plugin-host/PluginHostManager.test.ts
++++ b/m3/plugin-host/PluginHostManager.test.ts
+@@ -12,6 +12,7 @@ import {
+   M3_PLUGIN_BRIDGE_VERSION,
+ } from "./bridgeProtocol.ts";
+ import { validatePluginManifest } from "./manifest.ts";
++import { handleM3PluginHttpRequest } from "./server/httpHandler.ts";
+ import { PluginHostManager } from "./server/PluginHostManager.ts";
+ 
+ describe("m3/plugin-host", () => {
+@@ -136,12 +137,26 @@ http.createServer((req, res) => {
+       const dashboard = listed.plugins.find((p) => p.manifest.id === "dashboard");
+       assert.isDefined(dashboard);
+       assert.strictEqual(dashboard.status, "active");
+-      assert.include(dashboard.entryUrl ?? "", "/api/m3-plugins/static/dashboard/index.html");
++      const staticEntry = dashboard.entryUrl ?? "";
++      assert.match(staticEntry, /\/api\/m3-plugins\/static\/dashboard\/[A-Za-z0-9_-]+\/index\.html/);
++      const staticTicket = staticEntry.match(/\/static\/dashboard\/([^/]+)\//)?.[1];
++      assert.isString(staticTicket);
++      assert.isTrue(manager.hasFrameTicket("dashboard", staticTicket!));
++      assert.isFalse(manager.hasFrameTicket("sidecar-demo", staticTicket!));
+ 
+       // Static asset resolution & path traversal defense
+       const indexAsset = await manager.resolveStaticAsset("dashboard", "index.html");
+       assert.isNotNull(indexAsset);
+       assert.strictEqual(new TextDecoder().decode(indexAsset.bytes), "<h1>M3 Dashboard</h1>");
++      const staticResponse = await handleM3PluginHttpRequest(manager, {
++        method: "GET",
++        url: staticEntry,
++        headers: {},
++        readText: async () => "",
++        readBytes: async () => new Uint8Array(),
++      });
++      assert.strictEqual(staticResponse.status, 200);
++      assert.strictEqual(new TextDecoder().decode(staticResponse.body), "<h1>M3 Dashboard</h1>");
+ 
+       const traversalAsset = await manager.resolveStaticAsset("dashboard", "../../etc/passwd");
+       assert.isNull(traversalAsset);
+@@ -151,6 +166,37 @@ http.createServer((req, res) => {
+       assert.isDefined(sidecar);
+       assert.strictEqual(sidecar.status, "active");
+       assert.isNotNull(sidecar.sidecarPort);
++      const sidecarEntry = sidecar.entryUrl ?? "";
++      const sidecarTicket = sidecarEntry.match(/\/sidecar\/sidecar-demo\/([^/]+)\//)?.[1];
++      assert.isString(sidecarTicket);
++      const sdkResponse = await handleM3PluginHttpRequest(manager, {
++        method: "GET",
++        url: `/api/m3-plugins/sidecar/sidecar-demo/${sidecarTicket}/sdk.js`,
++        headers: {},
++        readText: async () => "",
++        readBytes: async () => new Uint8Array(),
++      });
++      assert.strictEqual(sdkResponse.status, 200);
++      assert.include(
++        typeof sdkResponse.body === "string"
++          ? sdkResponse.body
++          : new TextDecoder().decode(sdkResponse.body),
++        "window.M3Plugin",
++      );
++      const proxiedResponse = await handleM3PluginHttpRequest(manager, {
++        method: "GET",
++        url: `/api/m3-plugins/sidecar/sidecar-demo/${sidecarTicket}/config`,
++        headers: {},
++        readText: async () => "",
++        readBytes: async () => new Uint8Array(),
++      });
++      assert.strictEqual(proxiedResponse.status, 200);
++      assert.include(
++        typeof proxiedResponse.body === "string"
++          ? proxiedResponse.body
++          : new TextDecoder().decode(proxiedResponse.body),
++        '"url":"/config"',
++      );
+ 
+       const healthRes = await fetch(`http://127.0.0.1:${sidecar.sidecarPort}/health`);
+       assert.strictEqual(healthRes.status, 200);
+@@ -163,6 +209,7 @@ http.createServer((req, res) => {
+       assert.strictEqual(disabled.enabled, false);
+       assert.strictEqual(disabled.status, "disabled");
+       assert.isNull(manager.getSidecarPort("sidecar-demo"));
++      assert.isFalse(manager.hasFrameTicket("sidecar-demo", sidecarTicket!));
+     } finally {
+       await manager.shutdown();
+       await NodeFSP.rm(tmpDir, { recursive: true, force: true });
 diff --git a/m3/plugin-host/manifest.ts b/m3/plugin-host/manifest.ts
 index 5dc348af..d0fe5d7d 100644
 --- a/m3/plugin-host/manifest.ts
@@ -1574,6 +1733,157 @@ index 5dc348af..d0fe5d7d 100644
    "agent:spawned",
    "agent:status",
    "message:sent",
+diff --git a/m3/plugin-host/server/PluginHostManager.ts b/m3/plugin-host/server/PluginHostManager.ts
+index df93faf3..6ecbeae2 100644
+--- a/m3/plugin-host/server/PluginHostManager.ts
++++ b/m3/plugin-host/server/PluginHostManager.ts
+@@ -1,5 +1,6 @@
+ // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalFetch:off -- standalone M3 plugin host manages ~/.m3/plugins, sidecar processes, and dynamic localhost ports outside Effect core.
+ import * as NodeChildProcess from "node:child_process";
++import * as NodeCrypto from "node:crypto";
+ import * as NodeFSP from "node:fs/promises";
+ import * as NodeNet from "node:net";
+ import * as NodeOS from "node:os";
+@@ -136,6 +137,7 @@ export class PluginHostManager {
+   private readonly sidecars = new Map<string, RunningSidecar>();
+   private readonly sidecarErrors = new Map<string, string>();
+   private readonly eventSubscribers = new Set<(event: M3BridgeEventMessage) => void>();
++  private readonly frameTickets = new Map<string, { readonly pluginId: string; readonly expiresAt: number }>();
+ 
+   constructor(options: PluginHostOptions = {}) {
+     this.m3HomeDir = options.m3HomeDir
+@@ -145,6 +147,32 @@ export class PluginHostManager {
+     this.statePath = NodePath.join(this.m3HomeDir, "userdata", "plugins-state.json");
+   }
+ 
++  issueFrameTicket(pluginId: string): string {
++    const now = Date.now();
++    for (const [ticket, entry] of this.frameTickets) {
++      if (entry.expiresAt <= now) this.frameTickets.delete(ticket);
++    }
++    const ticket = NodeCrypto.randomBytes(24).toString("base64url");
++    this.frameTickets.set(ticket, { pluginId, expiresAt: now + 5 * 60_000 });
++    return ticket;
++  }
++
++  hasFrameTicket(pluginId: string, ticket: string): boolean {
++    const entry = this.frameTickets.get(ticket);
++    if (!entry) return false;
++    if (entry.expiresAt <= Date.now()) {
++      this.frameTickets.delete(ticket);
++      return false;
++    }
++    return entry.pluginId === pluginId;
++  }
++
++  private revokeFrameTickets(pluginId: string): void {
++    for (const [ticket, entry] of this.frameTickets) {
++      if (entry.pluginId === pluginId) this.frameTickets.delete(ticket);
++    }
++  }
++
+   private async readState(): Promise<PersistedPluginsState> {
+     try {
+       const raw = await NodeFSP.readFile(this.statePath, "utf8");
+@@ -264,6 +292,7 @@ export class PluginHostManager {
+   }
+ 
+   async shutdown(): Promise<void> {
++    this.frameTickets.clear();
+     const ids = [...this.sidecars.keys()];
+     await Promise.all(ids.map((id) => this.stopSidecar(id)));
+   }
+@@ -345,6 +374,7 @@ export class PluginHostManager {
+         if (manifest.runtime.type === "sidecar") {
+           const running = await this.ensureSidecarRunning(manifest, rootDir);
+           const errorMessage = this.sidecarErrors.get(manifest.id);
++          const frameTicket = running ? this.issueFrameTicket(manifest.id) : null;
+           return {
+             manifest,
+             rootDir,
+@@ -352,7 +382,7 @@ export class PluginHostManager {
+             status: errorMessage ? "error" : running ? "active" : "starting",
+             isSymlink,
+             entryUrl: running
+-              ? `/api/m3-plugins/sidecar/${encodeURIComponent(manifest.id)}/?m3_plugin_id=${encodeURIComponent(manifest.id)}`
++              ? `/api/m3-plugins/sidecar/${encodeURIComponent(manifest.id)}/${frameTicket}/?m3_plugin_id=${encodeURIComponent(manifest.id)}`
+               : null,
+             sidecarPort: running?.port ?? null,
+             ...(errorMessage ? { errorMessage } : {}),
+@@ -362,13 +392,14 @@ export class PluginHostManager {
+         }
+ 
+         const cleanEntry = manifest.runtime.entry.replace(/^\/+/, "");
++        const frameTicket = this.issueFrameTicket(manifest.id);
+         return {
+           manifest,
+           rootDir,
+           enabled: true,
+           status: "active",
+           isSymlink,
+-          entryUrl: `/api/m3-plugins/static/${encodeURIComponent(manifest.id)}/${cleanEntry}?m3_plugin_id=${encodeURIComponent(manifest.id)}`,
++          entryUrl: `/api/m3-plugins/static/${encodeURIComponent(manifest.id)}/${frameTicket}/${cleanEntry}?m3_plugin_id=${encodeURIComponent(manifest.id)}`,
+           sidecarPort: null,
+           ...(saved?.installedAt ? { installedAt: saved.installedAt } : {}),
+           ...(saved?.sourceUrl ? { sourceUrl: saved.sourceUrl } : {}),
+@@ -449,6 +480,7 @@ export class PluginHostManager {
+     const target = listed.plugins.find((p) => p.manifest.id === pluginId);
+     if (!target) return false;
+     await this.stopSidecar(pluginId);
++    this.revokeFrameTickets(pluginId);
+     await NodeFSP.rm(target.rootDir, { recursive: true, force: true });
+     const state = await this.readState();
+     const { [pluginId]: _removed, ...rest } = state.plugins;
+@@ -470,6 +502,7 @@ export class PluginHostManager {
+     });
+     if (!enabled) {
+       await this.stopSidecar(pluginId);
++      this.revokeFrameTickets(pluginId);
+     }
+     const listed = await this.list();
+     const updated = listed.plugins.find((p) => p.manifest.id === pluginId);
+diff --git a/m3/plugin-host/server/httpHandler.ts b/m3/plugin-host/server/httpHandler.ts
+index b4998634..7841150d 100644
+--- a/m3/plugin-host/server/httpHandler.ts
++++ b/m3/plugin-host/server/httpHandler.ts
+@@ -176,7 +176,12 @@ export async function handleM3PluginHttpRequest(
+     const rest = pathname.slice(staticPrefix.length);
+     const slashIdx = rest.indexOf("/");
+     const pluginId = decodeURIComponent(slashIdx === -1 ? rest : rest.slice(0, slashIdx));
+-    const assetPath = slashIdx === -1 ? "index.html" : rest.slice(slashIdx + 1);
++    let assetPath = slashIdx === -1 ? "index.html" : rest.slice(slashIdx + 1);
++    const ticketSlash = assetPath.indexOf("/");
++    if (ticketSlash > 0) {
++      const ticket = assetPath.slice(0, ticketSlash);
++      if (manager.hasFrameTicket(pluginId, ticket)) assetPath = assetPath.slice(ticketSlash + 1);
++    }
+     const asset = await manager.resolveStaticAsset(pluginId, assetPath);
+     if (!asset) return errorResponse("Plugin asset not found.", 404);
+     return {
+@@ -194,7 +199,22 @@ export async function handleM3PluginHttpRequest(
+     const rest = pathname.slice(sidecarPrefix.length);
+     const slashIdx = rest.indexOf("/");
+     const pluginId = decodeURIComponent(slashIdx === -1 ? rest : rest.slice(0, slashIdx));
+-    const subPath = slashIdx === -1 ? "" : rest.slice(slashIdx + 1);
++    let subPath = slashIdx === -1 ? "" : rest.slice(slashIdx + 1);
++    const ticketSlash = subPath.indexOf("/");
++    if (ticketSlash > 0) {
++      const ticket = subPath.slice(0, ticketSlash);
++      if (manager.hasFrameTicket(pluginId, ticket)) subPath = subPath.slice(ticketSlash + 1);
++    }
++    if (subPath === "sdk.js" && method === "GET") {
++      return {
++        status: 200,
++        headers: {
++          "content-type": "application/javascript; charset=utf-8",
++          "cache-control": "no-store",
++        },
++        body: M3_PLUGIN_SDK_SOURCE,
++      };
++    }
+     return proxyToSidecar(manager, pluginId, subPath, parsedUrl.search, request);
+   }
+ 
 diff --git a/m3code-strata-bridge/.gitignore b/m3code-strata-bridge/.gitignore
 new file mode 100644
 index 00000000..4cb198ee
@@ -1692,7 +2002,7 @@ index 00000000..77de9f9b
 +```
 diff --git a/m3code-strata-bridge/index.html b/m3code-strata-bridge/index.html
 new file mode 100644
-index 00000000..4458a7dc
+index 00000000..7fbd4577
 --- /dev/null
 +++ b/m3code-strata-bridge/index.html
 @@ -0,0 +1,24 @@
@@ -1702,7 +2012,7 @@ index 00000000..4458a7dc
 +        <meta charset="utf-8">
 +        <meta name="viewport" content="width=device-width, initial-scale=1">
 +        <link rel="stylesheet" href="style.css">
-+        <script src="/api/m3-plugins/sdk.js"></script>
++        <script src="sdk.js"></script>
 +        <script type="module" src="src/app.js"></script>
 +        <title>Strata speed</title>
 +    </head>
