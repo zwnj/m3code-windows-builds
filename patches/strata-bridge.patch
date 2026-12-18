@@ -266,7 +266,7 @@ index 00000000..ce0ecf06
 +  }
 +}
 diff --git a/apps/server/src/m3PluginRoute.test.ts b/apps/server/src/m3PluginRoute.test.ts
-index 9464a5ea..9d735497 100644
+index 9464a5ea..8a57c73f 100644
 --- a/apps/server/src/m3PluginRoute.test.ts
 +++ b/apps/server/src/m3PluginRoute.test.ts
 @@ -13,6 +13,7 @@ import { afterEach, expect, it } from "vite-plus/test";
@@ -277,7 +277,7 @@ index 9464a5ea..9d735497 100644
  
  const disposers: Array<() => Promise<void>> = [];
  afterEach(async () => {
-@@ -63,3 +64,19 @@ it("lists plugins for a session that may maintain the environment", async () =>
+@@ -63,3 +64,55 @@ it("lists plugins for a session that may maintain the environment", async () =>
    const response = await handler(new Request("http://t3.test/api/m3-plugins"));
    expect(response.status).toBe(200);
  });
@@ -297,14 +297,81 @@ index 9464a5ea..9d735497 100644
 +    ),
 +  ).toBe(false);
 +});
++
++it("passes only uniquely matched Strata Access variables to the plugin sidecar", () => {
++  expect(
++    M3PluginRoute.findStrataCredentials([
++      {
++        instanceId: "strata-codex",
++        environment: [
++          { name: "STRATA_CLIENT_ID", value: "synthetic-client-id" },
++          { name: "STRATA_CLIENT_SECRET", value: "synthetic-client-secret" },
++          { name: "UNRELATED_SECRET", value: "must-not-pass" },
++        ],
++      },
++    ]),
++  ).toEqual({
++    CF_ACCESS_CLIENT_ID: "synthetic-client-id",
++    CF_ACCESS_CLIENT_SECRET: "synthetic-client-secret",
++  });
++  expect(
++    M3PluginRoute.findStrataCredentials([
++      {
++        instanceId: "one",
++        environment: [
++          { name: "STRATA_CLIENT_ID", value: "id-1" },
++          { name: "STRATA_CLIENT_SECRET", value: "secret-1" },
++        ],
++      },
++      {
++        instanceId: "two",
++        environment: [
++          { name: "STRATA_CLIENT_ID", value: "id-2" },
++          { name: "STRATA_CLIENT_SECRET", value: "secret-2" },
++        ],
++      },
++    ]),
++  ).toEqual({});
++});
 diff --git a/apps/server/src/m3PluginRoute.ts b/apps/server/src/m3PluginRoute.ts
-index b1d39f72..13e65c46 100644
+index b1d39f72..d47651c9 100644
 --- a/apps/server/src/m3PluginRoute.ts
 +++ b/apps/server/src/m3PluginRoute.ts
-@@ -8,6 +8,23 @@ import { PluginHostManager } from "../../../m3/plugin-host/server/PluginHostMana
+@@ -1,12 +1,53 @@
+ import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
+ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+ 
+ import { handleM3PluginHttpRequest } from "../../../m3/plugin-host/server/httpHandler.ts";
+ import { PluginHostManager } from "../../../m3/plugin-host/server/PluginHostManager.ts";
  import { authenticateMediaRequest } from "./auth/http.ts";
  import * as ServerConfig from "./config.ts";
- 
++import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
++
++const STRATA_PLUGIN_ID = "m3code-strata-bridge";
++
++export function findStrataCredentials(
++  entries: ReadonlyArray<{
++    readonly instanceId: string;
++    readonly environment: ReadonlyArray<{ readonly name: string; readonly value: string }>;
++  }>,
++): Readonly<Record<string, string>> {
++  const matching = entries.flatMap(({ environment }) => {
++    const variables = new Map(environment.map(({ name, value }) => [name, value]));
++    const clientId = variables.get("STRATA_CLIENT_ID");
++    const clientSecret = variables.get("STRATA_CLIENT_SECRET");
++    return clientId && clientSecret ? [{ clientId, clientSecret }] : [];
++  });
++  if (matching.length !== 1) return {};
++  const credentials = matching[0]!;
++  return {
++    CF_ACCESS_CLIENT_ID: credentials.clientId,
++    CF_ACCESS_CLIENT_SECRET: credentials.clientSecret,
++  };
++}
++
 +export function hasM3PluginFrameTicket(
 +  manager: PluginHostManager,
 +  method: string,
@@ -321,11 +388,40 @@ index b1d39f72..13e65c46 100644
 +    return false;
 +  }
 +}
-+
+ 
  /**
   * Thin Effect HttpRouter bridge to the standalone `m3/plugin-host` server.
-  * Kept in its own file so upstream `apps/server/src/server.ts` only needs one line.
-@@ -19,8 +36,10 @@ export const routeLayer = Layer.unwrap(
+@@ -15,12 +56,39 @@ import * as ServerConfig from "./config.ts";
+ export const routeLayer = Layer.unwrap(
+   Effect.gen(function* () {
+     const config = yield* ServerConfig.ServerConfig;
+-    const manager = new PluginHostManager({ m3HomeDir: config.baseDir });
++    const providersOption = yield* Effect.serviceOption(
++      ProviderInstanceRegistry.ProviderInstanceRegistry,
++    );
++    const loadStrataCredentials = Effect.fn("M3PluginRoute.loadStrataCredentials")(function* (
++      providers: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
++    ) {
++      if (!providers.getResolvedEnvironment) return {};
++      const instances = yield* providers.listInstances;
++      const entries = yield* Effect.forEach(instances, (instance) =>
++        providers.getResolvedEnvironment!(instance.instanceId).pipe(
++          Effect.map((environment) => ({
++            instanceId: instance.instanceId,
++            environment: environment ?? [],
++          })),
++        ),
++      );
++      return findStrataCredentials(entries);
++    });
++    const context = yield* Effect.context<never>();
++    const manager = new PluginHostManager({
++      m3HomeDir: config.baseDir,
++      resolveSidecarEnvironment: async (pluginId) => {
++        if (pluginId !== STRATA_PLUGIN_ID || !Option.isSome(providersOption)) return {};
++        return Effect.runPromiseWith(context)(loadStrataCredentials(providersOption.value));
++      },
++    });
  
      const handler = Effect.fn("M3PluginRoute.handle")(function* () {
        // Plugins install from git and run sidecar processes on the host, so they need admin rights.
@@ -422,6 +518,29 @@ index 509905ba..9cb817dc 100644
  });
  
  export const layer = Layer.effect(InferenceRequestLog, make);
+diff --git a/apps/server/src/provider/ProviderInstanceRegistry.ts b/apps/server/src/provider/ProviderInstanceRegistry.ts
+index df6b43ea..183e4dd3 100644
+--- a/apps/server/src/provider/ProviderInstanceRegistry.ts
++++ b/apps/server/src/provider/ProviderInstanceRegistry.ts
+@@ -37,6 +37,9 @@ export class ProviderInstanceRegistry extends Context.Service<
+     readonly getInstance: (
+       instanceId: ProviderInstanceId,
+     ) => Effect.Effect<ProviderInstance | undefined>;
++    readonly getResolvedEnvironment?: (
++      instanceId: ProviderInstanceId,
++    ) => Effect.Effect<ResolvedProviderInstanceEnvironment | undefined>;
+     readonly listInstances: Effect.Effect<ReadonlyArray<ProviderInstance>>;
+     readonly listUnavailable: Effect.Effect<ReadonlyArray<ServerProvider>>;
+     /** streamChanges subscribes on consumption; use subscribeChanges before forking to avoid missing the next publish. */
+@@ -769,6 +772,8 @@ export const makeProviderInstanceRegistry = Effect.fn(
+ 
+   const registry: ProviderInstanceRegistry["Service"] = {
+     getInstance: (id) => Ref.get(entries).pipe(Effect.map((map) => map.get(id)?.instance)),
++    getResolvedEnvironment: (id) =>
++      Ref.get(entries).pipe(Effect.map((map) => map.get(id)?.secrets.environment)),
+     listInstances: Ref.get(entries).pipe(
+       Effect.map(
+         (map) =>
 diff --git a/apps/server/src/ws.test.ts b/apps/server/src/ws.test.ts
 index 65e6035c..73036d70 100644
 --- a/apps/server/src/ws.test.ts
@@ -1734,7 +1853,7 @@ index 5dc348af..d0fe5d7d 100644
    "agent:status",
    "message:sent",
 diff --git a/m3/plugin-host/server/PluginHostManager.ts b/m3/plugin-host/server/PluginHostManager.ts
-index df93faf3..6ecbeae2 100644
+index df93faf3..36a93c4a 100644
 --- a/m3/plugin-host/server/PluginHostManager.ts
 +++ b/m3/plugin-host/server/PluginHostManager.ts
 @@ -1,5 +1,6 @@
@@ -1744,7 +1863,23 @@ index df93faf3..6ecbeae2 100644
  import * as NodeFSP from "node:fs/promises";
  import * as NodeNet from "node:net";
  import * as NodeOS from "node:os";
-@@ -136,6 +137,7 @@ export class PluginHostManager {
+@@ -34,6 +35,10 @@ interface RunningSidecar {
+ export interface PluginHostOptions {
+   /** Override base M3 home directory (defaults to M3CODE_HOME or ~/.m3). */
+   readonly m3HomeDir?: string;
++  /** Supplies narrowly scoped, already-resolved environment values to a sidecar at launch. */
++  readonly resolveSidecarEnvironment?: (
++    pluginId: string,
++  ) => Promise<Readonly<Record<string, string>>>;
+ }
+ 
+ const EMPTY_STATE: PersistedPluginsState = { plugins: {} };
+@@ -132,10 +137,12 @@ export class PluginHostManager {
+   readonly m3HomeDir: string;
+   readonly pluginsDir: string;
+   readonly statePath: string;
++  private readonly resolveSidecarEnvironment: PluginHostOptions["resolveSidecarEnvironment"];
+ 
    private readonly sidecars = new Map<string, RunningSidecar>();
    private readonly sidecarErrors = new Map<string, string>();
    private readonly eventSubscribers = new Set<(event: M3BridgeEventMessage) => void>();
@@ -1752,10 +1887,13 @@ index df93faf3..6ecbeae2 100644
  
    constructor(options: PluginHostOptions = {}) {
      this.m3HomeDir = options.m3HomeDir
-@@ -145,6 +147,32 @@ export class PluginHostManager {
+@@ -143,6 +150,33 @@ export class PluginHostManager {
+       : resolveDefaultM3Home();
+     this.pluginsDir = NodePath.join(this.m3HomeDir, "plugins");
      this.statePath = NodePath.join(this.m3HomeDir, "userdata", "plugins-state.json");
-   }
- 
++    this.resolveSidecarEnvironment = options.resolveSidecarEnvironment;
++  }
++
 +  issueFrameTicket(pluginId: string): string {
 +    const now = Date.now();
 +    for (const [ticket, entry] of this.frameTickets) {
@@ -1780,12 +1918,29 @@ index df93faf3..6ecbeae2 100644
 +    for (const [ticket, entry] of this.frameTickets) {
 +      if (entry.pluginId === pluginId) this.frameTickets.delete(ticket);
 +    }
-+  }
-+
+   }
+ 
    private async readState(): Promise<PersistedPluginsState> {
-     try {
-       const raw = await NodeFSP.readFile(this.statePath, "utf8");
-@@ -264,6 +292,7 @@ export class PluginHostManager {
+@@ -193,11 +227,18 @@ export class PluginHostManager {
+     }
+ 
+     const port = await allocateLoopbackPort();
++    let resolvedEnvironment: Readonly<Record<string, string>> = {};
++    try {
++      resolvedEnvironment = (await this.resolveSidecarEnvironment?.(manifest.id)) ?? {};
++    } catch {
++      // Sidecars still start without optional host-provided credentials.
++    }
+     const child = NodeChildProcess.spawn(manifest.runtime.command, [...manifest.runtime.args], {
+       cwd: rootDir,
+       env: {
+         ...process.env,
+         ...manifest.runtime.env,
++        ...resolvedEnvironment,
+         PORT: String(port),
+         M3_PLUGIN_PORT: String(port),
+         M3_PLUGIN_ID: manifest.id,
+@@ -264,6 +305,7 @@ export class PluginHostManager {
    }
  
    async shutdown(): Promise<void> {
@@ -1793,7 +1948,7 @@ index df93faf3..6ecbeae2 100644
      const ids = [...this.sidecars.keys()];
      await Promise.all(ids.map((id) => this.stopSidecar(id)));
    }
-@@ -345,6 +374,7 @@ export class PluginHostManager {
+@@ -345,6 +387,7 @@ export class PluginHostManager {
          if (manifest.runtime.type === "sidecar") {
            const running = await this.ensureSidecarRunning(manifest, rootDir);
            const errorMessage = this.sidecarErrors.get(manifest.id);
@@ -1801,7 +1956,7 @@ index df93faf3..6ecbeae2 100644
            return {
              manifest,
              rootDir,
-@@ -352,7 +382,7 @@ export class PluginHostManager {
+@@ -352,7 +395,7 @@ export class PluginHostManager {
              status: errorMessage ? "error" : running ? "active" : "starting",
              isSymlink,
              entryUrl: running
@@ -1810,7 +1965,7 @@ index df93faf3..6ecbeae2 100644
                : null,
              sidecarPort: running?.port ?? null,
              ...(errorMessage ? { errorMessage } : {}),
-@@ -362,13 +392,14 @@ export class PluginHostManager {
+@@ -362,13 +405,14 @@ export class PluginHostManager {
          }
  
          const cleanEntry = manifest.runtime.entry.replace(/^\/+/, "");
@@ -1826,7 +1981,7 @@ index df93faf3..6ecbeae2 100644
            sidecarPort: null,
            ...(saved?.installedAt ? { installedAt: saved.installedAt } : {}),
            ...(saved?.sourceUrl ? { sourceUrl: saved.sourceUrl } : {}),
-@@ -449,6 +480,7 @@ export class PluginHostManager {
+@@ -449,6 +493,7 @@ export class PluginHostManager {
      const target = listed.plugins.find((p) => p.manifest.id === pluginId);
      if (!target) return false;
      await this.stopSidecar(pluginId);
@@ -1834,7 +1989,7 @@ index df93faf3..6ecbeae2 100644
      await NodeFSP.rm(target.rootDir, { recursive: true, force: true });
      const state = await this.readState();
      const { [pluginId]: _removed, ...rest } = state.plugins;
-@@ -470,6 +502,7 @@ export class PluginHostManager {
+@@ -470,6 +515,7 @@ export class PluginHostManager {
      });
      if (!enabled) {
        await this.stopSidecar(pluginId);
