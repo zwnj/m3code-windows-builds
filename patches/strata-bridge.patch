@@ -3537,10 +3537,10 @@ index 00000000..5ac0f238
 +}
 diff --git a/m3code-strata-bridge/src/server.js b/m3code-strata-bridge/src/server.js
 new file mode 100644
-index 00000000..de6f77a7
+index 00000000..3a4f1d0f
 --- /dev/null
 +++ b/m3code-strata-bridge/src/server.js
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,92 @@
 +import { createServer } from "node:http";
 +import { readFile } from "node:fs/promises";
 +import path from "node:path";
@@ -3584,6 +3584,11 @@ index 00000000..de6f77a7
 +            localTokenConfigured: Boolean(process.env.STRATA_BRIDGE_LOCAL_TOKEN),
 +            cloudflareConfigured: Boolean(
 +                process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET,
++            ),
++            proxyConfigured: Boolean(
++                process.env.STRATA_BRIDGE_LOCAL_TOKEN &&
++                    process.env.CF_ACCESS_CLIENT_ID &&
++                    process.env.CF_ACCESS_CLIENT_SECRET,
 +            ),
 +        });
 +        return;
