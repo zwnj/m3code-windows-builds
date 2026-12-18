@@ -266,7 +266,7 @@ index 00000000..ce0ecf06
 +  }
 +}
 diff --git a/apps/server/src/m3PluginRoute.test.ts b/apps/server/src/m3PluginRoute.test.ts
-index 9464a5ea..8a57c73f 100644
+index 9464a5ea..6d156ae8 100644
 --- a/apps/server/src/m3PluginRoute.test.ts
 +++ b/apps/server/src/m3PluginRoute.test.ts
 @@ -13,6 +13,7 @@ import { afterEach, expect, it } from "vite-plus/test";
@@ -277,7 +277,7 @@ index 9464a5ea..8a57c73f 100644
  
  const disposers: Array<() => Promise<void>> = [];
  afterEach(async () => {
-@@ -63,3 +64,55 @@ it("lists plugins for a session that may maintain the environment", async () =>
+@@ -63,3 +64,63 @@ it("lists plugins for a session that may maintain the environment", async () =>
    const response = await handler(new Request("http://t3.test/api/m3-plugins"));
    expect(response.status).toBe(200);
  });
@@ -333,12 +333,22 @@ index 9464a5ea..8a57c73f 100644
 +    ]),
 +  ).toEqual({});
 +});
++
++it("recognizes only loopback inference proxy URLs for sharing its API key with the sidecar", () => {
++  expect(M3PluginRoute.isLocalInferenceProxy("http://127.0.0.1:43189/v1")).toBe(true);
++  expect(M3PluginRoute.isLocalInferenceProxy("http://localhost:43189/v1/")).toBe(true);
++  expect(M3PluginRoute.isLocalInferenceProxy("https://127.0.0.1:43189/v1")).toBe(false);
++  expect(M3PluginRoute.isLocalInferenceProxy("http://example.com/v1")).toBe(false);
++  expect(M3PluginRoute.isLocalInferenceProxy("http://127.0.0.1:43189/v1/other")).toBe(false);
++});
 diff --git a/apps/server/src/m3PluginRoute.ts b/apps/server/src/m3PluginRoute.ts
-index b1d39f72..d47651c9 100644
+index b1d39f72..967038cc 100644
 --- a/apps/server/src/m3PluginRoute.ts
 +++ b/apps/server/src/m3PluginRoute.ts
-@@ -1,12 +1,53 @@
- import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
+@@ -1,12 +1,69 @@
+-import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
++import { AuthEnvironmentMaintainScope, InferenceServerId } from "@t3tools/contracts";
++import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
  import * as Effect from "effect/Effect";
  import * as Layer from "effect/Layer";
 +import * as Option from "effect/Option";
@@ -349,8 +359,23 @@ index b1d39f72..d47651c9 100644
  import { authenticateMediaRequest } from "./auth/http.ts";
  import * as ServerConfig from "./config.ts";
 +import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
++import * as ServerSettings from "./serverSettings.ts";
++import { requireSettingsSecret } from "./secrets/settingsSecretValue.ts";
 +
 +const STRATA_PLUGIN_ID = "m3code-strata-bridge";
++
++export function isLocalInferenceProxy(baseUrl: string): boolean {
++  try {
++    const url = new URL(baseUrl);
++    return (
++      url.protocol === "http:" &&
++      (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]") &&
++      url.pathname.replace(/\/$/, "") === "/v1"
++    );
++  } catch {
++    return false;
++  }
++}
 +
 +export function findStrataCredentials(
 +  entries: ReadonlyArray<{
@@ -391,7 +416,7 @@ index b1d39f72..d47651c9 100644
  
  /**
   * Thin Effect HttpRouter bridge to the standalone `m3/plugin-host` server.
-@@ -15,12 +56,39 @@ import * as ServerConfig from "./config.ts";
+@@ -15,12 +72,65 @@ import * as ServerConfig from "./config.ts";
  export const routeLayer = Layer.unwrap(
    Effect.gen(function* () {
      const config = yield* ServerConfig.ServerConfig;
@@ -399,8 +424,12 @@ index b1d39f72..d47651c9 100644
 +    const providersOption = yield* Effect.serviceOption(
 +      ProviderInstanceRegistry.ProviderInstanceRegistry,
 +    );
++    const settingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
++    const secretsOption = yield* Effect.serviceOption(SecretResolver.SecretResolver);
 +    const loadStrataCredentials = Effect.fn("M3PluginRoute.loadStrataCredentials")(function* (
 +      providers: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
++      settings: ServerSettings.ServerSettingsService["Service"],
++      secrets: SecretResolver.SecretResolver["Service"],
 +    ) {
 +      if (!providers.getResolvedEnvironment) return {};
 +      const instances = yield* providers.listInstances;
@@ -412,14 +441,36 @@ index b1d39f72..d47651c9 100644
 +          })),
 +        ),
 +      );
-+      return findStrataCredentials(entries);
++      const credentials = findStrataCredentials(entries);
++      const inferenceServer = yield* settings.getSettings.pipe(
++        Effect.map((value) => value.inferenceServers[InferenceServerId.make("strata-friend")]),
++        Effect.option,
++      );
++      if (
++        Option.isNone(inferenceServer) ||
++        !inferenceServer.value?.enabled ||
++        !isLocalInferenceProxy(inferenceServer.value.baseUrl)
++      ) return credentials;
++      const localToken = yield* requireSettingsSecret(secrets, inferenceServer.value.apiKey).pipe(
++        Effect.option,
++      );
++      return Option.isSome(localToken) && localToken.value.trim() !== ""
++        ? { ...credentials, STRATA_BRIDGE_LOCAL_TOKEN: localToken.value.trim() }
++        : credentials;
 +    });
 +    const context = yield* Effect.context<never>();
 +    const manager = new PluginHostManager({
 +      m3HomeDir: config.baseDir,
 +      resolveSidecarEnvironment: async (pluginId) => {
-+        if (pluginId !== STRATA_PLUGIN_ID || !Option.isSome(providersOption)) return {};
-+        return Effect.runPromiseWith(context)(loadStrataCredentials(providersOption.value));
++        if (
++          pluginId !== STRATA_PLUGIN_ID ||
++          !Option.isSome(providersOption) ||
++          !Option.isSome(settingsOption) ||
++          !Option.isSome(secretsOption)
++        ) return {};
++        return Effect.runPromiseWith(context)(
++          loadStrataCredentials(providersOption.value, settingsOption.value, secretsOption.value),
++        );
 +      },
 +    });
  
@@ -1755,10 +1806,10 @@ index a9784d60..419eae92 100644
    );
  }
 diff --git a/m3/plugin-host/PluginHostManager.test.ts b/m3/plugin-host/PluginHostManager.test.ts
-index 22a0f004..c4b5b9d5 100644
+index 22a0f004..3e226b1d 100644
 --- a/m3/plugin-host/PluginHostManager.test.ts
 +++ b/m3/plugin-host/PluginHostManager.test.ts
-@@ -12,6 +12,7 @@ import {
+@@ -12,9 +12,25 @@ import {
    M3_PLUGIN_BRIDGE_VERSION,
  } from "./bridgeProtocol.ts";
  import { validatePluginManifest } from "./manifest.ts";
@@ -1766,7 +1817,25 @@ index 22a0f004..c4b5b9d5 100644
  import { PluginHostManager } from "./server/PluginHostManager.ts";
  
  describe("m3/plugin-host", () => {
-@@ -136,12 +137,26 @@ http.createServer((req, res) => {
++  it("keeps frame tickets stable for long-lived iframes until the host shuts down", async () => {
++    const tmpDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "m3-plugin-ticket-test-"));
++    const manager = new PluginHostManager({ m3HomeDir: tmpDir });
++    try {
++      const first = manager.issueFrameTicket("strata-bridge");
++      assert.strictEqual(manager.issueFrameTicket("strata-bridge"), first);
++      assert.strictEqual(manager.hasFrameTicket("strata-bridge", first), true);
++      assert.strictEqual(manager.hasFrameTicket("other-plugin", first), false);
++      await manager.shutdown();
++      assert.strictEqual(manager.hasFrameTicket("strata-bridge", first), false);
++    } finally {
++      await NodeFSP.rm(tmpDir, { recursive: true, force: true });
++    }
++  });
++
+   it("validates static and sidecar plugin.json manifests and rejects path traversal", () => {
+     const validStatic = validatePluginManifest({
+       id: "prompt-dashboard",
+@@ -136,12 +152,26 @@ http.createServer((req, res) => {
        const dashboard = listed.plugins.find((p) => p.manifest.id === "dashboard");
        assert.isDefined(dashboard);
        assert.strictEqual(dashboard.status, "active");
@@ -1794,7 +1863,7 @@ index 22a0f004..c4b5b9d5 100644
  
        const traversalAsset = await manager.resolveStaticAsset("dashboard", "../../etc/passwd");
        assert.isNull(traversalAsset);
-@@ -151,6 +166,37 @@ http.createServer((req, res) => {
+@@ -151,6 +181,37 @@ http.createServer((req, res) => {
        assert.isDefined(sidecar);
        assert.strictEqual(sidecar.status, "active");
        assert.isNotNull(sidecar.sidecarPort);
@@ -1832,7 +1901,7 @@ index 22a0f004..c4b5b9d5 100644
  
        const healthRes = await fetch(`http://127.0.0.1:${sidecar.sidecarPort}/health`);
        assert.strictEqual(healthRes.status, 200);
-@@ -163,6 +209,7 @@ http.createServer((req, res) => {
+@@ -163,6 +224,7 @@ http.createServer((req, res) => {
        assert.strictEqual(disabled.enabled, false);
        assert.strictEqual(disabled.status, "disabled");
        assert.isNull(manager.getSidecarPort("sidecar-demo"));
@@ -1853,7 +1922,7 @@ index 5dc348af..d0fe5d7d 100644
    "agent:status",
    "message:sent",
 diff --git a/m3/plugin-host/server/PluginHostManager.ts b/m3/plugin-host/server/PluginHostManager.ts
-index df93faf3..36a93c4a 100644
+index df93faf3..1cfe515f 100644
 --- a/m3/plugin-host/server/PluginHostManager.ts
 +++ b/m3/plugin-host/server/PluginHostManager.ts
 @@ -1,5 +1,6 @@
@@ -1883,11 +1952,11 @@ index df93faf3..36a93c4a 100644
    private readonly sidecars = new Map<string, RunningSidecar>();
    private readonly sidecarErrors = new Map<string, string>();
    private readonly eventSubscribers = new Set<(event: M3BridgeEventMessage) => void>();
-+  private readonly frameTickets = new Map<string, { readonly pluginId: string; readonly expiresAt: number }>();
++  private readonly frameTickets = new Map<string, { readonly pluginId: string }>();
  
    constructor(options: PluginHostOptions = {}) {
      this.m3HomeDir = options.m3HomeDir
-@@ -143,6 +150,33 @@ export class PluginHostManager {
+@@ -143,6 +150,27 @@ export class PluginHostManager {
        : resolveDefaultM3Home();
      this.pluginsDir = NodePath.join(this.m3HomeDir, "plugins");
      this.statePath = NodePath.join(this.m3HomeDir, "userdata", "plugins-state.json");
@@ -1895,23 +1964,17 @@ index df93faf3..36a93c4a 100644
 +  }
 +
 +  issueFrameTicket(pluginId: string): string {
-+    const now = Date.now();
 +    for (const [ticket, entry] of this.frameTickets) {
-+      if (entry.expiresAt <= now) this.frameTickets.delete(ticket);
++      if (entry.pluginId === pluginId) return ticket;
 +    }
 +    const ticket = NodeCrypto.randomBytes(24).toString("base64url");
-+    this.frameTickets.set(ticket, { pluginId, expiresAt: now + 5 * 60_000 });
++    this.frameTickets.set(ticket, { pluginId });
 +    return ticket;
 +  }
 +
 +  hasFrameTicket(pluginId: string, ticket: string): boolean {
 +    const entry = this.frameTickets.get(ticket);
-+    if (!entry) return false;
-+    if (entry.expiresAt <= Date.now()) {
-+      this.frameTickets.delete(ticket);
-+      return false;
-+    }
-+    return entry.pluginId === pluginId;
++    return entry?.pluginId === pluginId;
 +  }
 +
 +  private revokeFrameTickets(pluginId: string): void {
@@ -1921,7 +1984,7 @@ index df93faf3..36a93c4a 100644
    }
  
    private async readState(): Promise<PersistedPluginsState> {
-@@ -193,11 +227,18 @@ export class PluginHostManager {
+@@ -193,11 +221,18 @@ export class PluginHostManager {
      }
  
      const port = await allocateLoopbackPort();
@@ -1940,7 +2003,7 @@ index df93faf3..36a93c4a 100644
          PORT: String(port),
          M3_PLUGIN_PORT: String(port),
          M3_PLUGIN_ID: manifest.id,
-@@ -264,6 +305,7 @@ export class PluginHostManager {
+@@ -264,6 +299,7 @@ export class PluginHostManager {
    }
  
    async shutdown(): Promise<void> {
@@ -1948,7 +2011,7 @@ index df93faf3..36a93c4a 100644
      const ids = [...this.sidecars.keys()];
      await Promise.all(ids.map((id) => this.stopSidecar(id)));
    }
-@@ -345,6 +387,7 @@ export class PluginHostManager {
+@@ -345,6 +381,7 @@ export class PluginHostManager {
          if (manifest.runtime.type === "sidecar") {
            const running = await this.ensureSidecarRunning(manifest, rootDir);
            const errorMessage = this.sidecarErrors.get(manifest.id);
@@ -1956,7 +2019,7 @@ index df93faf3..36a93c4a 100644
            return {
              manifest,
              rootDir,
-@@ -352,7 +395,7 @@ export class PluginHostManager {
+@@ -352,7 +389,7 @@ export class PluginHostManager {
              status: errorMessage ? "error" : running ? "active" : "starting",
              isSymlink,
              entryUrl: running
@@ -1965,7 +2028,7 @@ index df93faf3..36a93c4a 100644
                : null,
              sidecarPort: running?.port ?? null,
              ...(errorMessage ? { errorMessage } : {}),
-@@ -362,13 +405,14 @@ export class PluginHostManager {
+@@ -362,13 +399,14 @@ export class PluginHostManager {
          }
  
          const cleanEntry = manifest.runtime.entry.replace(/^\/+/, "");
@@ -1981,7 +2044,7 @@ index df93faf3..36a93c4a 100644
            sidecarPort: null,
            ...(saved?.installedAt ? { installedAt: saved.installedAt } : {}),
            ...(saved?.sourceUrl ? { sourceUrl: saved.sourceUrl } : {}),
-@@ -449,6 +493,7 @@ export class PluginHostManager {
+@@ -449,6 +487,7 @@ export class PluginHostManager {
      const target = listed.plugins.find((p) => p.manifest.id === pluginId);
      if (!target) return false;
      await this.stopSidecar(pluginId);
@@ -1989,7 +2052,7 @@ index df93faf3..36a93c4a 100644
      await NodeFSP.rm(target.rootDir, { recursive: true, force: true });
      const state = await this.readState();
      const { [pluginId]: _removed, ...rest } = state.plugins;
-@@ -470,6 +515,7 @@ export class PluginHostManager {
+@@ -470,6 +509,7 @@ export class PluginHostManager {
      });
      if (!enabled) {
        await this.stopSidecar(pluginId);
@@ -2051,10 +2114,10 @@ index 00000000..4cb198ee
 +.env.*
 diff --git a/m3code-strata-bridge/README.md b/m3code-strata-bridge/README.md
 new file mode 100644
-index 00000000..77de9f9b
+index 00000000..4b786898
 --- /dev/null
 +++ b/m3code-strata-bridge/README.md
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,94 @@
 +# M3 Code Strata-friend Bridge
 +
 +## 現在の状態
@@ -2085,17 +2148,11 @@ index 00000000..77de9f9b
 +
 +変更はこの作業フォルダ内だけです。GitHubへの反映やActionsの実行はしていません。
 +
-+### 2. M3起動時に秘密情報を環境変数へ渡す
++### 2. M3の設定を確認する
 +
-+M3サーバープロセスの起動時に、あなたが現在使っている安全な秘密情報管理方法から次の3つを環境変数として渡してください。
++Cloudflare Accessの2つの値は、すでに入力済みの**設定 → プロバイダー → Strata-friend → 環境変数**からM3がサーバー側で読み取ります。プラグインへ再入力したり、`.env` や別ファイルへコピーしたりしないでください。
 +
-+| 環境変数 | 必須 | 内容 |
-+| --- | --- | --- |
-+| `CF_ACCESS_CLIENT_ID` | はい | Cloudflare Access Service TokenのClient ID |
-+| `CF_ACCESS_CLIENT_SECRET` | はい | 同Service TokenのClient Secret |
-+| `STRATA_BRIDGE_LOCAL_TOKEN` | はい | Gatewayからローカルプロキシを保護するための新しいランダムトークン |
-+
-+これらの値をREADME、`plugin.json`、`.env`、Gitへ書かないでください。プラグインはWindows資格情報ストアを直接読みません。安全な起動時注入ができない場合、ここで作業を止めてください。**資格情報を平文ファイルへコピーする必要はありません。**
++ローカルプロキシの認証には、M3のInference Serverに保存したAPIキーをそのまま使います。**設定 → Inference**で `strata-friend` のAPIキーが空欄でないことを確認してください。初回設定なら、長いランダム値をAPIキー欄へ入力して保存します。値はM3の保護された秘密情報ストアに保存され、プラグイン画面やログには表示されません。
 +
 +任意設定は次の通りです。
 +
@@ -2121,9 +2178,9 @@ index 00000000..77de9f9b
 +| --- | --- |
 +| ID | `strata-friend`（別IDならプラグイン側も同じ値にする） |
 +| Base URL | `http://127.0.0.1:43189/v1` |
-+| API key | `STRATA_BRIDGE_LOCAL_TOKEN`と同じ値をM3の保護された秘密情報設定に保存 |
++| API key | 空欄にせず、M3の保護された秘密情報ストアへ保存 |
 +
-+ポートを変更した場合はBase URLも合わせてください。Cloudflare Accessの2つの値はこのAPI keyには使いません。API keyはローカルプロキシの認証に使い、プロキシがCloudflare Accessヘッダーへ置き換えます。
++ポートを変更した場合はBase URLも合わせてください。Cloudflare Accessの値とAPI keyは別のものです。API keyはローカルプロキシの認証に使い、M3は有効な `strata-friend` サーバーがloopback URLを使う場合だけサイドカーへ安全に渡します。プロバイダー環境変数とInference ServerのAPIキーを変更したら、PluginsからプラグインをReloadしてください。
 +
 +### 5. Strata用スレッドで確認する
 +
@@ -3076,10 +3133,10 @@ index 00000000..5d72ea28
 +}
 diff --git a/m3code-strata-bridge/src/app.js b/m3code-strata-bridge/src/app.js
 new file mode 100644
-index 00000000..d1b970fa
+index 00000000..3c821a4f
 --- /dev/null
 +++ b/m3code-strata-bridge/src/app.js
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,160 @@
 +import { selectThreadMetrics } from "./metrics.js";
 +import { SpeedMeter } from "./speed-meter.js";
 +
@@ -3096,7 +3153,7 @@ index 00000000..d1b970fa
 +let thread = null;
 +let result = null;
 +let config = { ...DEFAULTS };
-+let proxyConfigured = false;
++let proxyStatus = "Strata provider variables unavailable";
 +let hasSavedSettings = false;
 +
 +function loadSettings() {
@@ -3197,13 +3254,15 @@ index 00000000..d1b970fa
 +        document.querySelector("#server-id").value = config.serverId;
 +        document.querySelector("#model-id").value = config.modelId;
 +        document.querySelector("#provider-id").value = config.providerInstanceId;
-+        proxyConfigured = serverConfig.proxyConfigured === true;
++        proxyStatus = serverConfig.localTokenConfigured === true && serverConfig.cloudflareConfigured === true
++            ? "Proxy ready"
++            : serverConfig.localTokenConfigured !== true
++              ? "Set an API key in the M3 Inference Server entry"
++              : "Strata provider variables unavailable";
 +    } catch {
-+        proxyConfigured = false;
++        proxyStatus = "Proxy configuration unavailable";
 +    }
-+    document.querySelector("#proxy-status").textContent = proxyConfigured
-+        ? "Proxy ready"
-+        : "Proxy credentials unavailable";
++    document.querySelector("#proxy-status").textContent = proxyStatus;
 +
 +    M3Plugin.on("thread:selected", showThread);
 +    M3Plugin.on("inference:progress", updateProgress);
@@ -3478,10 +3537,10 @@ index 00000000..5ac0f238
 +}
 diff --git a/m3code-strata-bridge/src/server.js b/m3code-strata-bridge/src/server.js
 new file mode 100644
-index 00000000..1eb0a130
+index 00000000..de6f77a7
 --- /dev/null
 +++ b/m3code-strata-bridge/src/server.js
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,87 @@
 +import { createServer } from "node:http";
 +import { readFile } from "node:fs/promises";
 +import path from "node:path";
@@ -3522,10 +3581,9 @@ index 00000000..1eb0a130
 +            modelId: MODEL_ID,
 +            serverId: SERVER_ID,
 +            providerInstanceId: PROVIDER_INSTANCE_ID,
-+            proxyConfigured: Boolean(
-+                process.env.STRATA_BRIDGE_LOCAL_TOKEN &&
-+                    process.env.CF_ACCESS_CLIENT_ID &&
-+                    process.env.CF_ACCESS_CLIENT_SECRET,
++            localTokenConfigured: Boolean(process.env.STRATA_BRIDGE_LOCAL_TOKEN),
++            cloudflareConfigured: Boolean(
++                process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET,
 +            ),
 +        });
 +        return;
