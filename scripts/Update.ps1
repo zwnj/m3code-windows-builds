@@ -7,6 +7,26 @@ $root = $PSScriptRoot
 $mutex = New-Object System.Threading.Mutex($false, 'Local\M3CodePersonalUpdater')
 if (!$mutex.WaitOne(0)) { $mutex.Dispose(); return }
 $temp = $null
+
+function Get-InstallerDownload {
+    param(
+        [Parameter(Mandatory=$true)][string]$Uri,
+        [Parameter(Mandatory=$true)][string]$Destination,
+        [switch]$ShowProgress
+    )
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        $arguments = @('--location', '--fail', '--retry', '3', '--retry-delay', '2', '--output', $Destination)
+        if ($ShowProgress) { $arguments += '--progress-bar' }
+        else { $arguments += @('--silent', '--show-error') }
+        $arguments += $Uri
+        & $curl.Source @arguments
+        if ($LASTEXITCODE -ne 0) { throw "Installer download failed (curl exit code $LASTEXITCODE)." }
+        return
+    }
+    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec 1800
+}
+
 try {
     $config = Get-Content (Join-Path $root 'settings.json') -Raw | ConvertFrom-Json
     $repo = [string]$config.repository
@@ -40,7 +60,7 @@ try {
     $temp = Join-Path $root ('download-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $temp | Out-Null
     $exe = Join-Path $temp 'M3-Code-Setup.exe'
-    Invoke-WebRequest -UseBasicParsing -Uri $installerAsset[0].browser_download_url -OutFile $exe -TimeoutSec 1800
+    Get-InstallerDownload -Uri $installerAsset[0].browser_download_url -Destination $exe -ShowProgress:$Manual
     # Do not depend on PowerShell module autoloading in a scheduled session.
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     $stream = [System.IO.File]::OpenRead($exe)
@@ -70,7 +90,7 @@ try {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Backup source is a reparse point: $source" }
         $n++
         $dest = Join-Path $backup "data-$n"
-        & robocopy.exe $source $dest /E /XJ /SL /R:1 /W:1 /COPY:DAT /DCOPY:DAT /NP /NFL /NDL | Out-Null
+        & robocopy.exe $source $dest /E /XJ /SL /R:1 /W:1 /MT:8 /COPY:DAT /DCOPY:DAT /NP /NFL /NDL | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "Backup failed: $source" }
         $index += @{ source = $source; folder = "data-$n" }
     }
