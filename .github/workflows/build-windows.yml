@@ -60,12 +60,12 @@ jobs:
                   echo "sha=$sha" >> "$GITHUB_OUTPUT"
                   echo "repository=$repo" >> "$GITHUB_OUTPUT"
                   echo "tag=$tag" >> "$GITHUB_OUTPUT"
-                  if jq -e --arg tag "$tag" 'any(.[]; .tag_name == $tag and (.draft | not) and (.prerelease | not))' <<< "$releases" >/dev/null; then
+                  if jq -e --arg prefix "m3-$sha-" 'any(.[]; (.draft | not) and (.prerelease | not) and (.tag_name | startswith($prefix)))' <<< "$releases" >/dev/null; then
                       echo 'needed=false' >> "$GITHUB_OUTPUT"
-                      echo '- Build: skipped (exact source and builder already published)' >> "$GITHUB_STEP_SUMMARY"
+                      echo '- Build: skipped (this upstream commit was already published)' >> "$GITHUB_STEP_SUMMARY"
                   else
                       echo 'needed=true' >> "$GITHUB_OUTPUT"
-                      echo '- Build: required (new source or builder)' >> "$GITHUB_STEP_SUMMARY"
+                      echo '- Build: required (new upstream commit)' >> "$GITHUB_STEP_SUMMARY"
                   fi
 
     build:
@@ -100,14 +100,19 @@ jobs:
             - uses: actions/setup-python@v6
               with:
                   python-version: '3.12'
-            - name: Source privacy gate and update isolation patch
+            - name: Source privacy gate and M3 integration patches
               shell: pwsh
               run: |
                   python control/scripts/privacy_check.py upstream control/config/privacy-allowlist.json
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                   python control/scripts/prepare.py upstream
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                  git -C upstream diff -- scripts/build-desktop-artifact.ts
+                  git -C upstream diff --check
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  python control/scripts/privacy_check.py upstream control/config/privacy-allowlist.json
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  git -C upstream diff --stat
+                  git -C upstream status --short
             - name: Verify compiler
               shell: pwsh
               run: |
