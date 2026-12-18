@@ -102,6 +102,169 @@ index 7b69542f..bb29ff5d 100644
            const first = meter.push(chunk);
            const moved = progressed;
            const reason = pendingStop;
+diff --git a/apps/server/src/inference/InferenceProgress.test.ts b/apps/server/src/inference/InferenceProgress.test.ts
+new file mode 100644
+index 00000000..700a0d26
+--- /dev/null
++++ b/apps/server/src/inference/InferenceProgress.test.ts
+@@ -0,0 +1,48 @@
++import { InferenceServerId, RunId, ThreadId } from "@t3tools/contracts";
++import { describe, expect, it } from "@effect/vitest";
++
++import { InferenceProgressTracker, estimateTokenCount } from "./InferenceProgress.ts";
++
++const makeProgress = (requestId: string, threadId: string) => ({
++  requestId,
++  threadId: ThreadId.make(threadId),
++  serverId: InferenceServerId.make("strata-friend"),
++  model: "qwen-flash",
++  purpose: "interactive" as const,
++  runId: RunId.make(`run-${requestId}`),
++  startedAt: 1_000,
++});
++
++describe("InferenceProgressTracker", () => {
++  it("keeps answer, reasoning, and tool estimates separate and excludes stale deltas", () => {
++    const tracker = new InferenceProgressTracker();
++    tracker.start(makeProgress("one", "thread-a"));
++    tracker.delta("one", "answer", "abcd", 1_500);
++    tracker.delta("one", "reasoning", "think", 1_700);
++    tracker.delta("one", "tool", "{\"cmd\":1}", 1_800);
++    tracker.delta("one", "answer", "efgh", 4_600);
++
++    const [progress] = tracker.forThread(ThreadId.make("thread-a"));
++    expect(progress?.answerTokensApprox).toBe(2);
++    expect(progress?.reasoningTokensApprox).toBe(1.25);
++    expect(progress?.toolTokensApprox).toBe(2.25);
++    expect(progress?.answerTokensPerSecond3sApprox).toBe(2);
++    expect(progress?.firstContentAt).toBe(1_500);
++  });
++
++  it("isolates threads and clears cancelled requests", () => {
++    const tracker = new InferenceProgressTracker();
++    tracker.start(makeProgress("one", "thread-a"));
++    tracker.start(makeProgress("two", "thread-b"));
++    tracker.delta("one", "answer", "abcd", 1_500);
++    tracker.finish("one");
++
++    expect(tracker.forThread(ThreadId.make("thread-a"))).toEqual([]);
++    expect(tracker.forThread(ThreadId.make("thread-b"))).toHaveLength(1);
++  });
++
++  it("labels token estimates from text shape rather than SSE event count", () => {
++    expect(estimateTokenCount("abcd")).toBe(1);
++    expect(estimateTokenCount("猫")).toBe(1);
++  });
++});
+diff --git a/apps/server/src/inference/InferenceProgress.ts b/apps/server/src/inference/InferenceProgress.ts
+new file mode 100644
+index 00000000..ce0ecf06
+--- /dev/null
++++ b/apps/server/src/inference/InferenceProgress.ts
+@@ -0,0 +1,103 @@
++import type { InferenceServerId, InferenceRequestPurpose, RunId, ThreadId } from "@t3tools/contracts";
++
++export type InferenceDeltaChannel = "answer" | "reasoning" | "tool";
++const WIDE_CHARACTER = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u;
++
++export interface InferenceProgressSnapshot {
++  requestId: string;
++  serverId: InferenceServerId;
++  model: string;
++  purpose: InferenceRequestPurpose;
++  runId: RunId | null;
++  startedAt: number;
++  firstContentAt: number | null;
++  firstAnswerAt: number | null;
++  answerTokensApprox: number;
++  reasoningTokensApprox: number;
++  toolTokensApprox: number;
++  answerTokensPerSecond3sApprox: number;
++  answerTokensPerSecondAvgApprox: number;
++}
++
++interface ActiveProgress extends InferenceProgressSnapshot {
++  threadId: ThreadId;
++  answerSamples: Array<{ readonly at: number; readonly tokens: number }>;
++}
++
++export interface InferenceProgressStart {
++  readonly requestId: string;
++  readonly threadId: ThreadId;
++  readonly serverId: InferenceServerId;
++  readonly model: string;
++  readonly purpose: InferenceRequestPurpose;
++  readonly runId: RunId | null;
++  readonly startedAt: number;
++}
++
++export function estimateTokenCount(text: string): number {
++  let wideCharacters = 0;
++  let otherCharacters = 0;
++  for (const character of text) {
++    if (WIDE_CHARACTER.test(character)) {
++      wideCharacters += 1;
++    } else {
++      otherCharacters += 1;
++    }
++  }
++  return wideCharacters + otherCharacters / 4;
++}
++
++export class InferenceProgressTracker {
++  private readonly active = new Map<string, ActiveProgress>();
++
++  start(input: InferenceProgressStart): void {
++    this.active.set(input.requestId, {
++      ...input,
++      firstContentAt: null,
++      firstAnswerAt: null,
++      answerTokensApprox: 0,
++      reasoningTokensApprox: 0,
++      toolTokensApprox: 0,
++      answerTokensPerSecond3sApprox: 0,
++      answerTokensPerSecondAvgApprox: 0,
++      answerSamples: [],
++    });
++  }
++
++  delta(requestId: string, channel: InferenceDeltaChannel, text: string, at: number): void {
++    const progress = this.active.get(requestId);
++    if (!progress || text.length === 0) return;
++    const tokens = estimateTokenCount(text);
++    progress.firstContentAt ??= at;
++    if (channel === "answer") {
++      progress.firstAnswerAt ??= at;
++      progress.answerTokensApprox += tokens;
++      progress.answerSamples.push({ at, tokens });
++      while (progress.answerSamples.length > 256) progress.answerSamples.shift();
++      const cutoff = at - 3_000;
++      while (progress.answerSamples.length > 0 && progress.answerSamples[0]!.at < cutoff) {
++        progress.answerSamples.shift();
++      }
++      const first = progress.answerSamples[0];
++      const elapsed = first === undefined ? 500 : Math.min(3_000, Math.max(500, at - first.at));
++      const sampleTokens = progress.answerSamples.reduce((sum, item) => sum + item.tokens, 0);
++      progress.answerTokensPerSecond3sApprox = sampleTokens / (elapsed / 1_000);
++      progress.answerTokensPerSecondAvgApprox =
++        progress.answerTokensApprox / (Math.max(500, at - progress.firstAnswerAt) / 1_000);
++    } else if (channel === "reasoning") {
++      progress.reasoningTokensApprox += tokens;
++    } else {
++      progress.toolTokensApprox += tokens;
++    }
++  }
++
++  finish(requestId: string): void {
++    this.active.delete(requestId);
++  }
++
++  forThread(threadId: ThreadId): ReadonlyArray<InferenceProgressSnapshot> {
++    return [...this.active.values()]
++      .filter((item) => item.threadId === threadId)
++      .map(({ threadId: _threadId, answerSamples: _answerSamples, ...snapshot }) => snapshot);
++  }
++}
 diff --git a/apps/server/src/persistence/InferenceRequests.ts b/apps/server/src/persistence/InferenceRequests.ts
 index 509905ba..9cb817dc 100644
 --- a/apps/server/src/persistence/InferenceRequests.ts
@@ -280,18 +443,19 @@ index faf953e1..a94d5e11 100644
            inferenceServers
              .refresh(input.id)
 diff --git a/apps/web/src/components/M3PluginSlotHost.tsx b/apps/web/src/components/M3PluginSlotHost.tsx
-index be404b4b..ea2ffee1 100644
+index be404b4b..7a3cf0fe 100644
 --- a/apps/web/src/components/M3PluginSlotHost.tsx
 +++ b/apps/web/src/components/M3PluginSlotHost.tsx
-@@ -1,8 +1,16 @@
+@@ -1,8 +1,17 @@
  import { T, Var, useGT } from "gt-react";
-+import type { ScopedThreadRef } from "@t3tools/contracts";
++import type { InferenceThreadProgressResult, ScopedThreadRef } from "@t3tools/contracts";
 +import * as Option from "effect/Option";
  import { useEffect, useRef, useState } from "react";
  
-+import { useEnvironmentQuery } from "../state/query";
 +import { serverEnvironment } from "../state/server";
 +import { useEnvironmentThread } from "../state/threads";
++import { fetchPrimaryEnvironmentApi } from "../environments/primary/apiFetch";
++import { useAtomCommand } from "../state/use-atom-command";
 +
  const M3_PLUGIN_BRIDGE_VERSION = 1 as const;
  const API_BASE = "/api/m3-plugins";
@@ -300,7 +464,7 @@ index be404b4b..ea2ffee1 100644
  
  type M3PluginSlot = "sidebar-tab" | "right-panel" | "thread-toolbar" | "modal";
  
-@@ -77,13 +85,56 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
+@@ -77,13 +86,62 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
    };
  }
  
@@ -355,41 +519,97 @@ index be404b4b..ea2ffee1 100644
 +    threadRef?.threadId ?? null,
 +  );
 +  const currentThread = Option.getOrNull(threadState.data)?.thread ?? null;
++  const getInferenceProgress = useAtomCommand(serverEnvironment.getThreadInferenceProgress, {
++    reportFailure: false,
++  });
++  const getInferenceProgressRef = useRef(getInferenceProgress);
++  getInferenceProgressRef.current = getInferenceProgress;
++  const [inferenceProgress, setInferenceProgress] = useState<InferenceThreadProgressResult | null>(null);
    const [plugins, setPlugins] = useState<ReadonlyArray<M3PluginRecord>>([]);
    const [pluginsDir, setPluginsDir] = useState<string>("~/.m3/plugins");
    const [managerOpen, setManagerOpen] = useState(false);
-@@ -94,8 +145,26 @@ export function M3PluginSlotHost() {
+@@ -94,18 +152,47 @@ export function M3PluginSlotHost() {
    const [installLink, setInstallLink] = useState(false);
    const [busy, setBusy] = useState(false);
    const [statusBanner, setStatusBanner] = useState<string | null>(null);
++  const [listError, setListError] = useState<string | null>(null);
 +  const strataPluginEnabled = plugins.some(
 +    (plugin) => plugin.manifest.id === STRATA_BRIDGE_PLUGIN_ID && plugin.enabled,
 +  );
-+  const inferenceProgressQuery = useEnvironmentQuery(
-+    !strataPluginEnabled ||
-+      threadRef === null ||
-+      currentThread?.modelSelection.model !== STRATA_MODEL_ID
-+      ? null
-+      : serverEnvironment.getThreadInferenceProgress({
-+          environmentId: threadRef.environmentId,
-+          input: {
-+            threadId: threadRef.threadId,
-+            activityRunId: currentThread.activeRunId,
-+          },
-+        }),
-+  );
- 
--  const iframeRefs = useRef<Map<string, HTMLIFrameElement>>(new Map());
 +  const iframeRefs = useRef<Map<string, { readonly pluginId: string; readonly frame: HTMLIFrameElement }>>(
 +    new Map(),
 +  );
  
-   const fetchPlugins = async () => {
+-  const iframeRefs = useRef<Map<string, HTMLIFrameElement>>(new Map());
++  const showBanner = (message: string, ms = 6000) => {
++    setStatusBanner(message);
++    window.setTimeout(() => setStatusBanner(null), ms);
++  };
+ 
+-  const fetchPlugins = async () => {
++  const readApiError = async (response: Response): Promise<string> => {
      try {
-@@ -130,26 +199,59 @@ export function M3PluginSlotHost() {
+-      const response = await fetch(API_BASE, { cache: "no-store" });
+-      if (!response.ok) return;
++      const body = (await response.json()) as { error?: unknown };
++      if (typeof body?.error === "string" && body.error.length > 0) return body.error;
++    } catch {
++      // Non-JSON error bodies fall back to the status line.
++    }
++    return `${response.status} ${response.statusText}`.trim();
++  };
++
++  const requestErrorMessage = (error: unknown) =>
++    error instanceof Error && error.message ? error.message : gt("Plugin request failed.");
++
++  const fetchPlugins = async (): Promise<boolean> => {
++    try {
++      const response = await fetchPrimaryEnvironmentApi(API_BASE, { cache: "no-store" });
++      if (!response.ok) {
++        setListError(await readApiError(response));
++        return false;
++      }
+       const data = (await response.json()) as PluginListResponse;
+       setPlugins(data.plugins ?? []);
+       if (data.pluginsDir) setPluginsDir(data.pluginsDir);
++      setListError(null);
++      return true;
+     } catch {
+-      // Server may still be booting.
++      setListError(gt("Plugin request failed."));
++      return false;
+     }
+   };
+ 
+@@ -114,14 +201,19 @@ export function M3PluginSlotHost() {
+     let cancelled = false;
+     void (async () => {
+       try {
+-        const response = await fetch(API_BASE, { cache: "no-store" });
+-        if (!response.ok || cancelled) return;
++        const response = await fetchPrimaryEnvironmentApi(API_BASE, { cache: "no-store" });
++        if (cancelled) return;
++        if (!response.ok) {
++          setListError(await readApiError(response));
++          return;
++        }
+         const data = (await response.json()) as PluginListResponse;
+         if (cancelled) return;
+         setPlugins(data.plugins ?? []);
+         if (data.pluginsDir) setPluginsDir(data.pluginsDir);
+-      } catch {
+-        // Server may still be booting.
++        setListError(null);
++      } catch (error) {
++        if (!cancelled) setListError(requestErrorMessage(error));
+       }
+     })();
+     return () => {
+@@ -129,27 +221,101 @@ export function M3PluginSlotHost() {
+     };
    }, []);
  
-   const broadcastEvent = (eventName: string, payload: Record<string, unknown>) => {
+-  const broadcastEvent = (eventName: string, payload: Record<string, unknown>) => {
 -    const message = buildBridgeEvent(eventName, payload);
 -    for (const plugin of plugins) {
 -      if (!plugin.enabled) continue;
@@ -402,7 +622,48 @@ index be404b4b..ea2ffee1 100644
 -      }
 -      const frame = iframeRefs.current.get(plugin.manifest.id);
 -      frame?.contentWindow?.postMessage(message, "*");
--    }
++  useEffect(() => {
++    const environmentId = threadRef?.environmentId;
++    const threadId = threadRef?.threadId;
++    if (
++      !strataPluginEnabled ||
++      !environmentId ||
++      !threadId ||
++      currentThread?.modelSelection.model !== STRATA_MODEL_ID
++    ) {
++      setInferenceProgress(null);
++      return;
+     }
++
++    let disposed = false;
++    let inFlight = false;
++    const refresh = async () => {
++      if (inFlight || disposed) return;
++      inFlight = true;
++      try {
++        const result = await getInferenceProgressRef.current({
++          environmentId,
++          input: { threadId },
++        });
++        if (!disposed && result._tag === "Success") setInferenceProgress(result.value);
++      } finally {
++        inFlight = false;
++      }
++    };
++    void refresh();
++    const interval = window.setInterval(() => void refresh(), 500);
++    return () => {
++      disposed = true;
++      window.clearInterval(interval);
++    };
++  }, [
++    currentThread?.modelSelection.model,
++    strataPluginEnabled,
++    threadRef?.environmentId,
++    threadRef?.threadId,
++  ]);
++
++  const broadcastEvent = (eventName: string, payload: Record<string, unknown>) => {
 +    sendPluginEvent(plugins, iframeRefs.current, eventName, payload);
    };
  
@@ -415,13 +676,13 @@ index be404b4b..ea2ffee1 100644
 +            threadId: currentThread.id,
 +            providerInstanceId: currentThread.providerInstanceId,
 +            modelId: currentThread.modelSelection.model,
-+            activeRunId: currentThread.activeRunId,
++            activeRunId: inferenceProgress?.activityRunId ?? null,
 +          }
 +        : { threadId: null, providerInstanceId: null, modelId: null }),
 +      theme,
 +    });
 +  }, [
-+    currentThread?.activeRunId,
++    inferenceProgress?.activityRunId,
 +    currentThread?.id,
 +    currentThread?.modelSelection.model,
 +    currentThread?.providerInstanceId,
@@ -434,13 +695,13 @@ index be404b4b..ea2ffee1 100644
 +      threadId: currentThread?.id ?? null,
 +      modelId: currentThread?.modelSelection.model ?? null,
 +      providerInstanceId: currentThread?.providerInstanceId ?? null,
-+      result: inferenceProgressQuery.data ?? null,
++      result: inferenceProgress,
 +    });
 +  }, [
 +    currentThread?.id,
 +    currentThread?.modelSelection.model,
 +    currentThread?.providerInstanceId,
-+    inferenceProgressQuery.data,
++    inferenceProgress,
 +    plugins,
 +  ]);
 +
@@ -459,7 +720,7 @@ index be404b4b..ea2ffee1 100644
        const reply = (
          outcome:
            | { readonly ok: true; readonly result?: unknown }
-@@ -174,6 +276,21 @@ export function M3PluginSlotHost() {
+@@ -174,6 +340,21 @@ export function M3PluginSlotHost() {
              result: {
                url: window.location.href,
                pathname: window.location.pathname,
@@ -470,28 +731,28 @@ index be404b4b..ea2ffee1 100644
 +                      threadId: currentThread.id,
 +                      providerInstanceId: currentThread.providerInstanceId,
 +                      modelId: currentThread.modelSelection.model,
-+                      activeRunId: currentThread.activeRunId,
++                      activeRunId: inferenceProgress?.activityRunId ?? null,
 +                    }
 +                  : null,
 +              inferenceProgress:
 +                sourcePlugin?.manifest.id === STRATA_BRIDGE_PLUGIN_ID
-+                  ? inferenceProgressQuery.data ?? null
++                  ? inferenceProgress
 +                  : null,
 +              theme: document.documentElement.classList.contains("dark") ? "dark" : "light",
              },
            });
            break;
-@@ -204,7 +321,16 @@ export function M3PluginSlotHost() {
+@@ -204,7 +385,16 @@ export function M3PluginSlotHost() {
  
      window.addEventListener("message", handleMessage);
      return () => window.removeEventListener("message", handleMessage);
 -  }, [plugins]);
 +  }, [
-+    currentThread?.activeRunId,
++    inferenceProgress?.activityRunId,
 +    currentThread?.id,
 +    currentThread?.modelSelection.model,
 +    currentThread?.providerInstanceId,
-+    inferenceProgressQuery.data,
++    inferenceProgress,
 +    plugins,
 +    threadRef?.environmentId,
 +    threadRef?.threadId,
@@ -499,7 +760,7 @@ index be404b4b..ea2ffee1 100644
  
    const activePlugins = plugins.filter((p) => p.enabled && p.entryUrl !== null);
    const pluginsForSlot = (slot: M3PluginSlot) =>
-@@ -219,9 +345,10 @@ export function M3PluginSlotHost() {
+@@ -219,9 +409,10 @@ export function M3PluginSlotHost() {
    const activeTabPlugin = sidebarTabPlugins.find((p) => p.manifest.id === activeTabPluginId);
    const activeModalPlugin = modalPlugins.find((p) => p.manifest.id === activeModalPluginId);
  
@@ -513,7 +774,116 @@ index be404b4b..ea2ffee1 100644
    };
  
    const handleInstall = async () => {
-@@ -333,9 +460,9 @@ export function M3PluginSlotHost() {
+@@ -229,21 +420,21 @@ export function M3PluginSlotHost() {
+     if (!source) return;
+     setBusy(true);
+     try {
+-      const response = await fetch(`${API_BASE}/install`, {
++      const response = await fetchPrimaryEnvironmentApi(`${API_BASE}/install`, {
+         method: "POST",
+         headers: { "content-type": "application/json" },
+         body: JSON.stringify({ source, link: installLink }),
+       });
+-      const json = (await response.json()) as { ok?: boolean; error?: string };
+-      if (!response.ok || !json.ok) {
+-        setStatusBanner(json.error ?? gt("Install failed"));
++      const json = (await response.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
++      if (!response.ok || !json?.ok) {
++        showBanner(typeof json?.error === "string" && json.error ? json.error : gt("Install failed"));
+       } else {
+         setInstallSource("");
+         await fetchPlugins();
+         broadcastEvent("plugins:reloaded", { source });
+       }
+-    } catch {
+-      // Ignore transient network errors during install.
++    } catch (error) {
++      showBanner(requestErrorMessage(error));
+     }
+     setBusy(false);
+   };
+@@ -251,47 +442,65 @@ export function M3PluginSlotHost() {
+   const handleToggle = async (pluginId: string, enabled: boolean) => {
+     setBusy(true);
+     try {
+-      await fetch(`${API_BASE}/toggle`, {
++      const response = await fetchPrimaryEnvironmentApi(`${API_BASE}/toggle`, {
+         method: "POST",
+         headers: { "content-type": "application/json" },
+         body: JSON.stringify({ pluginId, enabled }),
+       });
++      if (!response.ok) {
++        showBanner(await readApiError(response));
++        return;
++      }
+       await fetchPlugins();
+-    } catch {
+-      // Ignore transient network errors during toggle.
++    } catch (error) {
++      showBanner(requestErrorMessage(error));
++    }
++    finally {
++      setBusy(false);
+     }
+-    setBusy(false);
+   };
+ 
+   const handleUninstall = async (pluginId: string) => {
+     setBusy(true);
+     try {
+-      await fetch(`${API_BASE}/uninstall`, {
++      const response = await fetchPrimaryEnvironmentApi(`${API_BASE}/uninstall`, {
+         method: "POST",
+         headers: { "content-type": "application/json" },
+         body: JSON.stringify({ pluginId }),
+       });
++      if (!response.ok) {
++        showBanner(await readApiError(response));
++        return;
++      }
+       if (activeRightPluginId === pluginId) setActiveRightPluginId(null);
+       if (activeTabPluginId === pluginId) setActiveTabPluginId(null);
+       if (activeModalPluginId === pluginId) setActiveModalPluginId(null);
+       await fetchPlugins();
+-    } catch {
+-      // Ignore transient network errors during uninstall.
++    } catch (error) {
++      showBanner(requestErrorMessage(error));
++    }
++    finally {
++      setBusy(false);
+     }
+-    setBusy(false);
+   };
+ 
+   const handleReload = async () => {
+     setBusy(true);
+     try {
+-      await fetch(`${API_BASE}/reload`, { method: "POST" });
+-      await fetchPlugins();
+-      setStatusBanner(gt("Plugins reloaded"));
+-      window.setTimeout(() => setStatusBanner(null), 2500);
+-    } catch {
+-      // Ignore transient network errors during reload.
++      const response = await fetchPrimaryEnvironmentApi(`${API_BASE}/reload`, { method: "POST" });
++      if (!response.ok) {
++        showBanner(await readApiError(response));
++        return;
++      }
++      if (await fetchPlugins()) {
++        showBanner(gt("Plugins reloaded"), 2500);
++      }
++    } catch (error) {
++      showBanner(requestErrorMessage(error));
++    }
++    finally {
++      setBusy(false);
+     }
+-    setBusy(false);
+   };
+ 
+   return (
+@@ -333,9 +542,9 @@ export function M3PluginSlotHost() {
            {toolbarPlugins.map((plugin) => (
              <iframe
                key={plugin.manifest.id}
@@ -525,7 +895,7 @@ index be404b4b..ea2ffee1 100644
                sandbox="allow-scripts allow-forms allow-same-origin"
                style={{
                  height: 32,
-@@ -390,9 +517,9 @@ export function M3PluginSlotHost() {
+@@ -390,9 +599,9 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -537,7 +907,7 @@ index be404b4b..ea2ffee1 100644
              sandbox="allow-scripts allow-forms allow-same-origin"
              style={{ flex: 1, width: "100%", border: 0 }}
            />
-@@ -436,7 +563,7 @@ export function M3PluginSlotHost() {
+@@ -436,7 +645,7 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -546,7 +916,7 @@ index be404b4b..ea2ffee1 100644
              title={activeTabPlugin.manifest.name}
              src={activeTabPlugin.entryUrl}
              sandbox="allow-scripts allow-forms allow-same-origin"
-@@ -494,7 +621,7 @@ export function M3PluginSlotHost() {
+@@ -494,7 +703,7 @@ export function M3PluginSlotHost() {
                </button>
              </div>
              <iframe
@@ -555,6 +925,626 @@ index be404b4b..ea2ffee1 100644
                title={activeModalPlugin.manifest.name}
                src={activeModalPlugin.entryUrl}
                sandbox="allow-scripts allow-forms allow-same-origin"
+@@ -610,6 +819,15 @@ export function M3PluginSlotHost() {
+               </button>
+             </div>
+ 
++              {listError ? (
++                <p
++                  role="alert"
++                  style={{ fontSize: 12, color: "#f87171", margin: "12px 0 0" }}
++                >
++                  {listError}
++                </p>
++              ) : null}
++
+             <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+               {plugins.length === 0 ? (
+                 <p style={{ fontSize: 12, opacity: 0.7, textAlign: "center", padding: "24px 0" }}>
+diff --git a/apps/web/src/environments/primary/apiFetch.test.ts b/apps/web/src/environments/primary/apiFetch.test.ts
+new file mode 100644
+index 00000000..a44f42e0
+--- /dev/null
++++ b/apps/web/src/environments/primary/apiFetch.test.ts
+@@ -0,0 +1,111 @@
++import { PRIMARY_LOCAL_ENVIRONMENT_ID, type DesktopBridge } from "@t3tools/contracts";
++import { afterEach, describe, expect, it, vi } from "vite-plus/test";
++
++import { fetchPrimaryEnvironmentApi } from "./apiFetch";
++import { __resetDesktopPrimaryAuthForTests } from "./desktopAuth";
++
++type FetchCall = readonly [string, RequestInit];
++
++function desktopBridge(overrides: Record<string, unknown> = {}) {
++  return {
++    getLocalEnvironmentEnabled: () => true,
++    getLocalEnvironmentBootstraps: () => [
++      {
++        id: PRIMARY_LOCAL_ENVIRONMENT_ID,
++        label: "Local environment",
++        httpBaseUrl: "http://127.0.0.1:3773",
++        wsBaseUrl: "ws://127.0.0.1:3773",
++        bootstrapToken: "desktop-bootstrap-token",
++      },
++    ],
++    ...overrides,
++  } as unknown as DesktopBridge;
++}
++
++function installWindow(windowValue: Record<string, unknown>) {
++  Object.defineProperty(globalThis, "window", { configurable: true, value: windowValue });
++}
++
++function firstCall(fetchMock: ReturnType<typeof vi.fn>): FetchCall {
++  const call = fetchMock.mock.calls[0];
++  if (!call) throw new Error("Expected fetch to have been called.");
++  return call as unknown as FetchCall;
++}
++
++describe("fetchPrimaryEnvironmentApi", () => {
++  afterEach(() => {
++    __resetDesktopPrimaryAuthForTests();
++    Reflect.deleteProperty(globalThis, "window");
++    vi.unstubAllGlobals();
++  });
++
++  it("keeps same-origin browser requests cookie-authenticated and untokenized", async () => {
++    const fetchMock = vi.fn().mockResolvedValue(new Response("[]", { status: 200 }));
++    vi.stubGlobal("fetch", fetchMock);
++    installWindow({ location: new URL("http://127.0.0.1:3773/settings") });
++
++    await fetchPrimaryEnvironmentApi("/api/m3-plugins", { cache: "no-store" });
++
++    const [url, init] = firstCall(fetchMock);
++    expect(url).toBe("http://127.0.0.1:3773/api/m3-plugins");
++    expect(init.credentials).toBe("include");
++    expect(init.cache).toBe("no-store");
++    expect(new Headers(init.headers).get("authorization")).toBeNull();
++  });
++
++  it("authorizes desktop-managed requests with the desktop bearer token and no cookies", async () => {
++    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
++    vi.stubGlobal("fetch", fetchMock);
++    installWindow({
++      location: new URL("http://127.0.0.1:3774/"),
++      desktopBridge: desktopBridge({
++        getLocalEnvironmentBearerToken: async () => "desktop-bearer-token",
++      }),
++    });
++
++    await fetchPrimaryEnvironmentApi("/api/m3-plugins/reload", { method: "POST" });
++
++    const [url, init] = firstCall(fetchMock);
++    expect(url).toBe("http://127.0.0.1:3773/api/m3-plugins/reload");
++    expect(init.method).toBe("POST");
++    expect(init.credentials).toBe("omit");
++    expect(new Headers(init.headers).get("authorization")).toBe("Bearer desktop-bearer-token");
++  });
++
++  it("preserves caller headers alongside the bearer token", async () => {
++    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
++    vi.stubGlobal("fetch", fetchMock);
++    installWindow({
++      location: new URL("http://127.0.0.1:3774/"),
++      desktopBridge: desktopBridge({
++        getLocalEnvironmentBearerToken: async () => "desktop-bearer-token",
++      }),
++    });
++
++    await fetchPrimaryEnvironmentApi("/api/m3-plugins/toggle", {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({ pluginId: "p", enabled: true }),
++    });
++
++    const [, init] = firstCall(fetchMock);
++    const headers = new Headers(init.headers);
++    expect(headers.get("content-type")).toBe("application/json");
++    expect(headers.get("authorization")).toBe("Bearer desktop-bearer-token");
++    expect(init.body).toBe(JSON.stringify({ pluginId: "p", enabled: true }));
++  });
++
++  it("fails without sending when the desktop bearer token is unavailable", async () => {
++    const fetchMock = vi.fn();
++    vi.stubGlobal("fetch", fetchMock);
++    installWindow({
++      location: new URL("http://127.0.0.1:3774/"),
++      desktopBridge: desktopBridge({
++        getLocalEnvironmentBearerToken: async () => null,
++      }),
++    });
++
++    await expect(fetchPrimaryEnvironmentApi("/api/m3-plugins")).rejects.toThrow();
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++});
+diff --git a/apps/web/src/environments/primary/apiFetch.ts b/apps/web/src/environments/primary/apiFetch.ts
+new file mode 100644
+index 00000000..c95f2bb0
+--- /dev/null
++++ b/apps/web/src/environments/primary/apiFetch.ts
+@@ -0,0 +1,41 @@
++import { msg } from "gt-react";
++
++import { m } from "../../i18n/messages";
++import { readDesktopPrimaryBearerToken } from "./desktopAuth";
++import { resolvePrimaryEnvironmentHttpUrl } from "./target";
++
++/** Mirrors `httpLayer`: same-origin browsers authenticate with cookies; desktop and cross-origin use bearer. */
++function usesSameOriginBrowserAuth(url: string): boolean {
++  if (
++    typeof window === "undefined" ||
++    window.desktopBridge !== undefined ||
++    !window.location.origin.startsWith("http")
++  ) {
++    return false;
++  }
++  return new URL(url).origin === window.location.origin;
++}
++
++/**
++ * Fetches a primary-environment HTTP API path with the host's own credentials:
++ * cookies for same-origin browsers, the desktop bearer token for the desktop renderer.
++ */
++export async function fetchPrimaryEnvironmentApi(
++  pathname: string,
++  init?: RequestInit,
++): Promise<Response> {
++  const url = resolvePrimaryEnvironmentHttpUrl(pathname);
++  const headers = new Headers(init?.headers);
++  let credentials: RequestCredentials;
++  if (usesSameOriginBrowserAuth(url)) {
++    credentials = "include";
++  } else {
++    const bearerToken = await readDesktopPrimaryBearerToken();
++    if (!bearerToken) {
++      throw new Error(m(msg("The desktop session could not authorize this request.")));
++    }
++    headers.set("authorization", `Bearer ${bearerToken}`);
++    credentials = "omit";
++  }
++  return fetch(url, { ...init, headers, credentials });
++}
+diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
+index c0620eb1..5d8869e4 100644
+--- a/apps/web/src/i18n/translations/de.json
++++ b/apps/web/src/i18n/translations/de.json
+@@ -2303,6 +2303,7 @@
+   "8fffd1cf07b7fbc6": "Ungültige Tastenkürzel-Konfiguration",
+   "9e4394e5b89e57a1": "Deine Threads werden wiederhergestellt…",
+   "5579a5d039c6962c": "{count, plural, one {{total} Thread wird aus der vorherigen Version migriert. Du kannst weiterarbeiten, während das läuft.} other {{total} Threads werden aus der vorherigen Version migriert. Du kannst weiterarbeiten, während das läuft.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3280,7 +3281,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "auf dem Computer, der diese Seite geöffnet hat"],
++      "c": [
++        " ",
++        "auf dem Computer, der diese Seite geöffnet hat"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3292,7 +3296,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· wer es ausführt, erhält diesen Zugriff"],
++      "c": [
++        " ",
++        "· wer es ausführt, erhält diesen Zugriff"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12806,6 +12813,7 @@
+   "7741243632056b81": "{step} · Transkript",
+   "c512071143a5ba32": "Diesen Thread gibt es nicht mehr.",
+   "ed169d23683fb6ac": "Thread wird geladen…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "Anfrage an die primäre Umgebung während {operation} fehlgeschlagen (HTTP {status}).",
+   "c5cd027743a2b5a6": "Ungültiges Kopplungstoken. Prüfe das Token und versuch es erneut.",
+   "0e4b49c8203aae81": "Zeitüberschreitung beim Warten auf eine authentifizierte Sitzung nach dem Bootstrap.",
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index b2c4081b..b5973dae 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -2303,6 +2303,7 @@
+   "8fffd1cf07b7fbc6": "Invalid keybindings configuration",
+   "9e4394e5b89e57a1": "Restoring your threads…",
+   "5579a5d039c6962c": "{count, plural, one {Migrating {total} thread from the previous version. You can keep working while this finishes.} other {Migrating {total} threads from the previous version. You can keep working while this finishes.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3281,7 +3282,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "on the computer that opened this page"]
++      "c": [
++        " ",
++        "on the computer that opened this page"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3293,7 +3297,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· whoever runs it gets this access"]
++      "c": [
++        " ",
++        "· whoever runs it gets this access"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "Only approve a sign-in you just started.",
+@@ -12814,6 +12821,7 @@
+   "7741243632056b81": "{step} · transcript",
+   "c512071143a5ba32": "This thread is no longer there.",
+   "ed169d23683fb6ac": "Loading the thread…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "Primary environment request failed during {operation} (HTTP {status}).",
+   "c5cd027743a2b5a6": "Invalid pairing token. Check the token and try again.",
+   "0e4b49c8203aae81": "Timed out waiting for authenticated session after bootstrap.",
+diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
+index 3bb3b3dc..0043f1f4 100644
+--- a/apps/web/src/i18n/translations/es.json
++++ b/apps/web/src/i18n/translations/es.json
+@@ -2303,6 +2303,7 @@
+   "8fffd1cf07b7fbc6": "Configuración de atajos de teclado no válida",
+   "9e4394e5b89e57a1": "Restaurando tus hilos…",
+   "5579a5d039c6962c": "{count, plural, one {Migrando {total} hilo de la versión anterior. Puedes seguir trabajando mientras termina.} other {Migrando {total} hilos de la versión anterior. Puedes seguir trabajando mientras termina.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3279,7 +3280,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "en el ordenador que abrió esta página"],
++      "c": [
++        " ",
++        "en el ordenador que abrió esta página"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3291,7 +3295,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· quien lo ejecute obtiene este acceso"],
++      "c": [
++        " ",
++        "· quien lo ejecute obtiene este acceso"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12800,6 +12807,7 @@
+   "7741243632056b81": "{step} · transcripción",
+   "c512071143a5ba32": "Este hilo ya no existe.",
+   "ed169d23683fb6ac": "Cargando el hilo…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "Falló una solicitud al entorno principal durante {operation} (HTTP {status}).",
+   "c5cd027743a2b5a6": "El token de emparejamiento no es válido. Revísalo e inténtalo de nuevo.",
+   "0e4b49c8203aae81": "Se agotó el tiempo de espera de la sesión autenticada tras el arranque.",
+diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
+index 42f54c05..8f05bd00 100644
+--- a/apps/web/src/i18n/translations/fr.json
++++ b/apps/web/src/i18n/translations/fr.json
+@@ -2303,6 +2303,7 @@
+   "8fffd1cf07b7fbc6": "Configuration des raccourcis clavier non valide",
+   "9e4394e5b89e57a1": "Restauration de vos fils…",
+   "5579a5d039c6962c": "{count, plural, one {Migration de {total} fil depuis la version précédente. Vous pouvez continuer à travailler en attendant.} other {Migration de {total} fils depuis la version précédente. Vous pouvez continuer à travailler en attendant.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3279,7 +3280,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "sur l’ordinateur qui a ouvert cette page"],
++      "c": [
++        " ",
++        "sur l’ordinateur qui a ouvert cette page"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3291,7 +3295,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· quiconque l’exécute obtient cet accès"],
++      "c": [
++        " ",
++        "· quiconque l’exécute obtient cet accès"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12804,6 +12811,7 @@
+   "7741243632056b81": "{step} · transcription",
+   "c512071143a5ba32": "Ce fil n’existe plus.",
+   "ed169d23683fb6ac": "Chargement du fil…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "La requête vers l’environnement principal a échoué pendant {operation} (HTTP {status}).",
+   "c5cd027743a2b5a6": "Jeton d’appairage non valide. Vérifiez le jeton et réessayez.",
+   "0e4b49c8203aae81": "Délai dépassé en attendant la session authentifiée après l’amorçage.",
+diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
+index 2240ecd8..e480ea01 100644
+--- a/apps/web/src/i18n/translations/ja.json
++++ b/apps/web/src/i18n/translations/ja.json
+@@ -2301,6 +2301,7 @@
+   "8fffd1cf07b7fbc6": "キーボードショートカットの構成が無効です",
+   "9e4394e5b89e57a1": "スレッドを復元しています…",
+   "5579a5d039c6962c": "{count, plural, other {以前のバージョンから {total} 件のスレッドを移行しています。完了するまで作業を続けられます。}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3277,7 +3278,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "(このページを開いたコンピューター上)"],
++      "c": [
++        " ",
++        "(このページを開いたコンピューター上)"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3289,7 +3293,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· 実行した人にこのアクセス権が付与されます"],
++      "c": [
++        " ",
++        "· 実行した人にこのアクセス権が付与されます"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12754,6 +12761,7 @@
+   "7741243632056b81": "{step} · トランスクリプト",
+   "c512071143a5ba32": "このスレッドはもう存在しません。",
+   "ed169d23683fb6ac": "スレッドを読み込んでいます…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "プライマリ環境へのリクエストが {operation} 中に失敗しました (HTTP {status})。",
+   "c5cd027743a2b5a6": "ペアリングトークンが無効です。トークンを確認して、もう一度お試しください。",
+   "0e4b49c8203aae81": "ブートストラップ後、認証済みセッションの待機がタイムアウトしました。",
+diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
+index 84ee3916..852b8137 100644
+--- a/apps/web/src/i18n/translations/ko.json
++++ b/apps/web/src/i18n/translations/ko.json
+@@ -2302,6 +2302,7 @@
+   "8fffd1cf07b7fbc6": "잘못된 단축키 구성",
+   "9e4394e5b89e57a1": "스레드를 복원하는 중…",
+   "5579a5d039c6962c": "{count, plural, other {이전 버전에서 스레드 {total}개를 마이그레이션하는 중입니다. 완료되는 동안 계속 작업할 수 있습니다.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3278,7 +3279,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "(이 페이지를 연 컴퓨터)"],
++      "c": [
++        " ",
++        "(이 페이지를 연 컴퓨터)"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3290,7 +3294,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· 실행하는 사람이 이 액세스 권한을 얻습니다"],
++      "c": [
++        " ",
++        "· 실행하는 사람이 이 액세스 권한을 얻습니다"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12754,6 +12761,7 @@
+   "7741243632056b81": "{step} · 기록",
+   "c512071143a5ba32": "이 스레드는 더 이상 존재하지 않습니다.",
+   "ed169d23683fb6ac": "스레드를 불러오는 중…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "{operation} 중 기본 환경 요청에 실패했습니다(HTTP {status}).",
+   "c5cd027743a2b5a6": "잘못된 페어링 토큰입니다. 토큰을 확인하고 다시 시도하세요.",
+   "0e4b49c8203aae81": "부트스트랩 후 인증된 세션을 기다리다 시간이 초과되었습니다.",
+diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
+index 34bf4cfd..1d600466 100644
+--- a/apps/web/src/i18n/translations/pt-BR.json
++++ b/apps/web/src/i18n/translations/pt-BR.json
+@@ -2303,6 +2303,7 @@
+   "8fffd1cf07b7fbc6": "Configuração de atalhos de teclado inválida",
+   "9e4394e5b89e57a1": "Restaurando suas threads…",
+   "5579a5d039c6962c": "{count, plural, one {Migrando {total} thread da versão anterior. Você pode continuar trabalhando enquanto isso termina.} other {Migrando {total} threads da versão anterior. Você pode continuar trabalhando enquanto isso termina.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3279,7 +3280,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "no computador que abriu esta página"],
++      "c": [
++        " ",
++        "no computador que abriu esta página"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3291,7 +3295,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· quem executar recebe este acesso"],
++      "c": [
++        " ",
++        "· quem executar recebe este acesso"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12804,6 +12811,7 @@
+   "7741243632056b81": "{step} · transcrição",
+   "c512071143a5ba32": "Esta thread não existe mais.",
+   "ed169d23683fb6ac": "Carregando a thread…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "A requisição ao ambiente principal falhou durante {operation} (HTTP {status}).",
+   "c5cd027743a2b5a6": "Token de pareamento inválido. Verifique o token e tente novamente.",
+   "0e4b49c8203aae81": "Tempo esgotado aguardando a sessão autenticada após a inicialização.",
+diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
+index b31d82fc..c85e85a1 100644
+--- a/apps/web/src/i18n/translations/ru.json
++++ b/apps/web/src/i18n/translations/ru.json
+@@ -2303,6 +2303,7 @@
+   "8fffd1cf07b7fbc6": "Некорректная конфигурация сочетаний клавиш",
+   "9e4394e5b89e57a1": "Восстановление тредов…",
+   "5579a5d039c6962c": "{count, plural, one {Перенос {total} треда из предыдущей версии. Можно продолжать работу, пока он идёт.} few {Перенос {total} тредов из предыдущей версии. Можно продолжать работу, пока он идёт.} many {Перенос {total} тредов из предыдущей версии. Можно продолжать работу, пока он идёт.} other {Перенос {total} треда из предыдущей версии. Можно продолжать работу, пока он идёт.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3279,7 +3280,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "на компьютере, который открыл эту страницу"],
++      "c": [
++        " ",
++        "на компьютере, который открыл эту страницу"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3291,7 +3295,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· этот доступ получит любой, кто это запустит"],
++      "c": [
++        " ",
++        "· этот доступ получит любой, кто это запустит"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12806,6 +12813,7 @@
+   "7741243632056b81": "{step} · расшифровка",
+   "c512071143a5ba32": "Этого треда больше нет.",
+   "ed169d23683fb6ac": "Загрузка треда…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "Запрос к основному окружению не удался во время {operation} (HTTP {status}).",
+   "c5cd027743a2b5a6": "Недействительный токен сопряжения. Проверьте токен и попробуйте ещё раз.",
+   "0e4b49c8203aae81": "Истекло время ожидания аутентифицированного сеанса после начальной загрузки.",
+diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
+index cfc5b313..2ef412f8 100644
+--- a/apps/web/src/i18n/translations/sv.json
++++ b/apps/web/src/i18n/translations/sv.json
+@@ -2303,6 +2303,7 @@
+   "8fffd1cf07b7fbc6": "Ogiltig konfiguration av kortkommandon",
+   "9e4394e5b89e57a1": "Återställer dina trådar…",
+   "5579a5d039c6962c": "{count, plural, one {Migrerar {total} tråd från den tidigare versionen. Du kan fortsätta arbeta medan det blir klart.} other {Migrerar {total} trådar från den tidigare versionen. Du kan fortsätta arbeta medan det blir klart.}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3279,7 +3280,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "på datorn som öppnade den här sidan"],
++      "c": [
++        " ",
++        "på datorn som öppnade den här sidan"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3291,7 +3295,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· den som kör den får den här åtkomsten"],
++      "c": [
++        " ",
++        "· den som kör den får den här åtkomsten"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12813,6 +12820,7 @@
+   "7741243632056b81": "{step} · transkript",
+   "c512071143a5ba32": "Den här tråden finns inte längre.",
+   "ed169d23683fb6ac": "Läser in tråden…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "Begäran till den primära miljön misslyckades under {operation} (HTTP {status}).",
+   "c5cd027743a2b5a6": "Ogiltig parkopplingstoken. Kontrollera token och försök igen.",
+   "0e4b49c8203aae81": "Tidsgränsen överskreds i väntan på en autentiserad session efter uppstart.",
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 32632c8b..40818b94 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -2307,6 +2307,7 @@
+   "8fffd1cf07b7fbc6": "快捷键配置无效",
+   "9e4394e5b89e57a1": "正在恢复你的会话…",
+   "5579a5d039c6962c": "{count, plural, other {正在从旧版本迁移 {total} 个会话。迁移期间你可以继续工作。}}",
++  "b2c38427d3a31dde": "Plugin request failed.",
+   "f3f037069970a30b": "Install failed",
+   "6d3cb458522ca1ff": "Plugins reloaded",
+   "eea0c6c5371e3293": "Local path, git URL, or github:owner/repo",
+@@ -3283,7 +3284,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "位于打开此页面的计算机上"],
++      "c": [
++        " ",
++        "位于打开此页面的计算机上"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -3295,7 +3299,10 @@
+       "v": "v"
+     },
+     {
+-      "c": [" ", "· 运行它的任何人都会获得此访问权限"],
++      "c": [
++        " ",
++        "· 运行它的任何人都会获得此访问权限"
++      ],
+       "i": 2,
+       "t": "span"
+     }
+@@ -12824,6 +12831,7 @@
+   "7741243632056b81": "{step} · 记录",
+   "c512071143a5ba32": "此会话已不存在。",
+   "ed169d23683fb6ac": "正在加载会话…",
++  "23910381118bcbf1": "The desktop session could not authorize this request.",
+   "8367779e149f723b": "主环境请求在 {operation} 期间失败（HTTP {status}）。",
+   "c5cd027743a2b5a6": "配对 token 无效。请检查后重试。",
+   "0e4b49c8203aae81": "引导完成后等待登录状态超时。",
 diff --git a/apps/web/src/routes/_chat.tsx b/apps/web/src/routes/_chat.tsx
 index a9784d60..419eae92 100644
 --- a/apps/web/src/routes/_chat.tsx
@@ -584,19 +1574,1962 @@ index 5dc348af..d0fe5d7d 100644
    "agent:spawned",
    "agent:status",
    "message:sent",
+diff --git a/m3code-strata-bridge/.gitignore b/m3code-strata-bridge/.gitignore
+new file mode 100644
+index 00000000..4cb198ee
+--- /dev/null
++++ b/m3code-strata-bridge/.gitignore
+@@ -0,0 +1,4 @@
++node_modules/
++*.log
++.env
++.env.*
+diff --git a/m3code-strata-bridge/README.md b/m3code-strata-bridge/README.md
+new file mode 100644
+index 00000000..77de9f9b
+--- /dev/null
++++ b/m3code-strata-bridge/README.md
+@@ -0,0 +1,100 @@
++# M3 Code Strata-friend Bridge
++
++## 現在の状態
++
++**実装とモックテストは完了しました。あなたのWindows版M3 Codeには、まだ導入されていません。**
++
++| 項目 | 状態 |
++| --- | --- |
++| Cloudflare Access認証プロキシ | 実装済み。固定のStrata-friend URLだけへ転送します。 |
++| 速度表示プラグイン | 実装済み。Strata用スレッドのtoolbarに表示します。 |
++| M3本体の連携パッチ | M3 1.1.0（上流 `b04a1049…`）へ組み込み、Windows版Releaseを公開済みです。 |
++| モックテスト | 成功。Strata-friendへ推論リクエストは送っていません。 |
++| パッチ入りWindows版のビルド | 成功。Actions run `50280529159` でReleaseの検証まで完了しました。 |
++| Windows版へのインストール、Cloudflare Access、実モデルでの確認 | 未実施です。 |
++| GitHubへの反映 | ビルド管理リポジトリへ反映し、M3 1.1.0のReleaseを公開しました。プラグイン単体のReleaseはありません。 |
++
++## あなたが行う作業
++
++次の順に進めてください。M3本体パッチを含むビルドが必要です。現行の公開Plugin Bridge APIだけでは、Gatewayの生成途中データをプラグインへ渡せないためです。
++
++### 1. パッチ入りM3をインストールする
++
++パッチ入りの [M3 Code Windows 1.1.0 Release](https://github.com/zwnj/m3code-windows-builds/releases/tag/m3-b04a1049af3a1d33ac37f7da6d01d90894575278-55182a65b469) を公開しました。現在の更新クライアントから手動確認するか、更新通知を待ち、Release情報を確認してインストールを承認してください。更新クライアントを導入していない場合は、ビルド管理リポジトリのREADME「Windows 更新クライアント」の手順を使ってください。
++
++パッチが将来の上流変更と競合した場合は、Actionsがビルドを止めます。その場合はパッチを更新してから次のビルドへ進めます。
++
++変更したソースからM3をビルドしてインストールしてください。**このビルドを導入するまでは、Gateway経由で推論できてもtoolbarにリアルタイム速度は表示されません。**
++
++変更はこの作業フォルダ内だけです。GitHubへの反映やActionsの実行はしていません。
++
++### 2. M3起動時に秘密情報を環境変数へ渡す
++
++M3サーバープロセスの起動時に、あなたが現在使っている安全な秘密情報管理方法から次の3つを環境変数として渡してください。
++
++| 環境変数 | 必須 | 内容 |
++| --- | --- | --- |
++| `CF_ACCESS_CLIENT_ID` | はい | Cloudflare Access Service TokenのClient ID |
++| `CF_ACCESS_CLIENT_SECRET` | はい | 同Service TokenのClient Secret |
++| `STRATA_BRIDGE_LOCAL_TOKEN` | はい | Gatewayからローカルプロキシを保護するための新しいランダムトークン |
++
++これらの値をREADME、`plugin.json`、`.env`、Gitへ書かないでください。プラグインはWindows資格情報ストアを直接読みません。安全な起動時注入ができない場合、ここで作業を止めてください。**資格情報を平文ファイルへコピーする必要はありません。**
++
++任意設定は次の通りです。
++
++| 環境変数 | 既定値 | 内容 |
++| --- | --- | --- |
++| `STRATA_BRIDGE_PROXY_PORT` | `43189` | ローカルプロキシの固定ポート |
++| `STRATA_BRIDGE_SERVER_ID` | `strata-friend` | M3に登録するInference Server ID |
++| `STRATA_BRIDGE_PROVIDER_ID` | 空 | 速度表示対象にするStrata用Codex provider instance ID |
++
++モデルIDは現在 `Unsloth-Qwen3.8-Flash-Next-UD-IQ4_XS-v3.1-basalt` に固定しています。
++
++### 3. プラグインをインストールして有効にする
++
++ビルド済みM3を起動し、**Settings → Plugins**から、このフォルダ `m3code-strata-bridge` をローカルプラグインとして追加して有効にしてください。
++
++プラグインの右パネルを開き、Inference Server IDとモデルIDを確認してください。Strata用スレッドに表示されるprovider instance IDを設定して保存します。IDが一致しないスレッドでは速度を表示しません。
++
++### 4. M3にInference Serverを登録する
++
++**Settings → Inference**でInference Serverを登録し、CodexからStrataを使う設定をこのServerに関連付けてください。
++
++| 項目 | 設定値 |
++| --- | --- |
++| ID | `strata-friend`（別IDならプラグイン側も同じ値にする） |
++| Base URL | `http://127.0.0.1:43189/v1` |
++| API key | `STRATA_BRIDGE_LOCAL_TOKEN`と同じ値をM3の保護された秘密情報設定に保存 |
++
++ポートを変更した場合はBase URLも合わせてください。Cloudflare Accessの2つの値はこのAPI keyには使いません。API keyはローカルプロキシの認証に使い、プロキシがCloudflare Accessヘッダーへ置き換えます。
++
++### 5. Strata用スレッドで確認する
++
++Strata用Codexスレッドを開き、通常の短い依頼を1回実行してください。追加のベンチマークは不要です。回答の生成中にtoolbarへ `~ tok/s` が出ること、完了後に `Avg tok/s` が残ることを確認します。
++
++生成中の値は文字数から計算した推定値です。完了後の平均はM3 Gatewayが得たusageとdecode時間を使います。CodexからStrataへ直接接続する従来方式ではGatewayを通らないため、表示されません。
++
++## 既知の制約
++
++- M3本体パッチを含むビルドが必要です。
++- 実際のWindowsビルド、Cloudflare Access接続、実モデルのusage形式は未検証です。
++- CodexのGateway連携は対象コミットで実験的です。Gateway用モデル設定では画像入力、Multi Agent、Web Searchに制限があります。
++- 速度表示は指定したモデルとprovider instance IDに結び付いています。別モデルへ切り替える場合は実装の更新も必要です。
++- `~ tok/s` は実トークン数やサーバー内部の純粋なdecode速度ではありません。
++
++## 無効化して従来方式へ戻す
++
++1. **Settings → Inference**でCodexとStrata用Inference Serverの関連付けを解除します。
++2. **Settings → Plugins**でプラグインを無効化または削除します。sidecarは終了時に両ポートと実行中の上流接続を閉じます。
++3. 現在使っているStrata用Codexの直接接続設定へ戻します。この作業では `~/.codex` と `~/.codex-strata` を変更していません。
++
++既存ビルドへ戻す場合は、次のビルドに含めたM3本体パッチをあなたのソース管理で戻してからビルドしてください。
++
++## テスト
++
++プラグインのモックテストは次のコマンドで実行できます。実際のStrata-friendには接続しません。
++
++```powershell
++cd m3code-strata-bridge
++npm test
++```
+diff --git a/m3code-strata-bridge/index.html b/m3code-strata-bridge/index.html
+new file mode 100644
+index 00000000..4458a7dc
+--- /dev/null
++++ b/m3code-strata-bridge/index.html
+@@ -0,0 +1,24 @@
++<!doctype html>
++<html lang="en">
++    <head>
++        <meta charset="utf-8">
++        <meta name="viewport" content="width=device-width, initial-scale=1">
++        <link rel="stylesheet" href="style.css">
++        <script src="/api/m3-plugins/sdk.js"></script>
++        <script type="module" src="src/app.js"></script>
++        <title>Strata speed</title>
++    </head>
++    <body>
++        <main id="toolbar" aria-live="polite">
++            <span id="speed"></span>
++            <button id="settings-button" type="button" aria-label="Configure Strata bridge" title="Configure Strata bridge">⚙</button>
++        </main>
++        <p id="thread-info">Open a thread to inspect its provider and model ID.</p>
++        <section id="settings" hidden>
++            <label>Inference server ID<input id="server-id" autocomplete="off"></label>
++            <label>Strata model ID<input id="model-id" autocomplete="off" readonly></label>
++            <label>Codex provider instance ID<input id="provider-id" autocomplete="off" placeholder="Optional"></label>
++            <div class="actions"><button id="save" type="button">Save</button><span id="proxy-status"></span></div>
++        </section>
++    </body>
++</html>
+diff --git a/m3code-strata-bridge/m3code.patch b/m3code-strata-bridge/m3code.patch
+new file mode 100644
+index 00000000..9a194482
+--- /dev/null
++++ b/m3code-strata-bridge/m3code.patch
+@@ -0,0 +1,847 @@
++diff --git a/apps/server/src/inference/InferenceGateway.test.ts b/apps/server/src/inference/InferenceGateway.test.ts
++index 1630df0d..b31e5344 100644
++--- a/apps/server/src/inference/InferenceGateway.test.ts
+++++ b/apps/server/src/inference/InferenceGateway.test.ts
++@@ -228,6 +228,11 @@ const makeHarness = Effect.fnUntraced(function* (threads: Layer.Layer<never> = L
++           record: (record) => Queue.offer(records, record).pipe(Effect.asVoid),
++           summarize: () => Effect.die("unused"),
++           latestForThread: () => Effect.die("unused"),
+++          latestStatusForThread: () => Effect.succeed(null),
+++          progressStart: () => {},
+++          progressDelta: () => {},
+++          progressFinish: () => {},
+++          progressForThread: () => [],
++         }),
++         Layer.effect(
++           InferenceAdmission.InferenceAdmission,
++@@ -742,6 +747,11 @@ const makeLifecycle = Effect.fnUntraced(function* (options: LifecycleOptions = {
++           record: (record) => Queue.offer(records, record).pipe(Effect.asVoid),
++           summarize: () => Effect.die("unused"),
++           latestForThread: () => Effect.die("unused"),
+++          latestStatusForThread: () => Effect.succeed(null),
+++          progressStart: () => {},
+++          progressDelta: () => {},
+++          progressFinish: () => {},
+++          progressForThread: () => [],
++         }),
++         Layer.succeed(InferenceAdmission.InferenceAdmission, {
++           // Mirrors the real queue: enqueueing is the acquire, waiting for a slot is interruptible.
++diff --git a/apps/server/src/inference/InferenceGateway.ts b/apps/server/src/inference/InferenceGateway.ts
++index 7b69542f..bb29ff5d 100644
++--- a/apps/server/src/inference/InferenceGateway.ts
+++++ b/apps/server/src/inference/InferenceGateway.ts
++@@ -455,18 +455,31 @@ const make = Effect.gen(function* () {
++     let upstreamHttpStatus: number | null = null;
++     let failureSignal: InferenceDiagnostics.InferenceSignal = "unknown";
++     let progressed = false;
+++    let progressAt = receivedAt;
++     const createMeter = () =>
++       makeUsageMeter(
++         protocol!,
++         prepared.streaming,
++-        watching
++-          ? (channel, text) => {
++-              progressed = true;
++-              pendingStop ??= watchdog.onDelta(channel, text);
++-            }
++-          : undefined,
+++        (channel, text) => {
+++          progressed = true;
+++          if (caller.threadId !== undefined) {
+++            requestLog.progressDelta(requestId, channel, text, progressAt);
+++          }
+++          if (watching) pendingStop ??= watchdog.onDelta(channel, text);
+++        },
++       );
++     let meter = createMeter();
+++    if (caller.threadId !== undefined && prepared.streaming) {
+++      requestLog.progressStart({
+++        requestId,
+++        threadId: caller.threadId,
+++        serverId,
+++        model: prepared.model,
+++        purpose,
+++        runId,
+++        startedAt: receivedAt,
+++      });
+++    }
++     const stopSignal = yield* Deferred.make<WatchdogReason>();
++     // "finished" once the reply has ended on its own, so a late idle tick cannot stop it.
++     const stoppedFor = yield* Ref.make<WatchdogReason | "finished" | undefined>(undefined);
++@@ -538,6 +551,7 @@ const make = Effect.gen(function* () {
++         upstreamHttpStatus,
++         ...usage,
++       });
+++      requestLog.progressFinish(requestId);
++     }, Effect.uninterruptible);
++     // The request scope closes even when the body is never read, e.g. the client left before it.
++     yield* Scope.addFinalizer(yield* Scope.Scope, finish("cancelled"));
++@@ -603,6 +617,17 @@ const make = Effect.gen(function* () {
++       }
++       const dispatchedAt = yield* Clock.currentTimeMillis;
++       yield* Ref.set(milestones, { admittedAt: dispatchedAt, dispatchedAt });
+++      if (caller.threadId !== undefined && prepared.streaming) {
+++        requestLog.progressStart({
+++          requestId,
+++          threadId: caller.threadId,
+++          serverId: target.serverId,
+++          model: prepared.model,
+++          purpose,
+++          runId,
+++          startedAt: dispatchedAt,
+++        });
+++      }
++       const execute = HttpClient.withScope(client).execute(
++         HttpClientRequest.post(`${target.base}/${route}`).pipe(
++           HttpClientRequest.setHeaders({
++@@ -725,6 +750,7 @@ const make = Effect.gen(function* () {
++         Effect.gen(function* () {
++           if (bufferedReply !== undefined) return;
++           progressed = false;
+++          progressAt = yield* Clock.currentTimeMillis;
++           const first = meter.push(chunk);
++           const moved = progressed;
++           const reason = pendingStop;
++diff --git a/apps/server/src/persistence/InferenceRequests.ts b/apps/server/src/persistence/InferenceRequests.ts
++index 509905ba..9cb817dc 100644
++--- a/apps/server/src/persistence/InferenceRequests.ts
+++++ b/apps/server/src/persistence/InferenceRequests.ts
++@@ -10,6 +10,12 @@ import {
++   ThreadId,
++ } from "@t3tools/contracts";
++ import { inferenceFailureAdvice } from "../inference/InferenceDiagnostics.ts";
+++import {
+++  InferenceProgressTracker,
+++  type InferenceDeltaChannel,
+++  type InferenceProgressSnapshot,
+++  type InferenceProgressStart,
+++} from "../inference/InferenceProgress.ts";
++ import * as Clock from "effect/Clock";
++ import * as Context from "effect/Context";
++ import * as DateTime from "effect/DateTime";
++@@ -73,6 +79,16 @@ export class InferenceRequestLog extends Context.Service<
++     readonly latestForThread: (
++       threadId: ThreadId,
++     ) => Effect.Effect<InferenceThreadLastRequest | null>;
+++    readonly latestStatusForThread: (threadId: ThreadId) => Effect.Effect<InferenceRequestStatus | null>;
+++    readonly progressStart: (input: InferenceProgressStart) => void;
+++    readonly progressDelta: (
+++      requestId: string,
+++      channel: InferenceDeltaChannel,
+++      text: string,
+++      at: number,
+++    ) => void;
+++    readonly progressFinish: (requestId: string) => void;
+++    readonly progressForThread: (threadId: ThreadId) => ReadonlyArray<InferenceProgressSnapshot>;
++   }
++ >()("t3/persistence/InferenceRequests/InferenceRequestLog") {}
++ 
++@@ -100,6 +116,7 @@ const Row = Schema.Struct({
++   reasoning_tokens: Schema.NullOr(Schema.Number),
++ });
++ const decodeRows = Schema.decodeUnknownEffect(Schema.Array(Row));
+++const decodeStatuses = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ status: InferenceRequestStatus })));
++ 
++ const fromRow = (row: typeof Row.Type): InferenceRequestRecord => ({
++   requestId: row.request_id,
++@@ -212,6 +229,7 @@ function aggregate(
++ const make = Effect.gen(function* () {
++   const sql = yield* SqlClient.SqlClient;
++   const lastPrunedAt = yield* Ref.make(Number.NEGATIVE_INFINITY);
+++  const progress = new InferenceProgressTracker();
++ 
++   const prune = Effect.fn("InferenceRequestLog.prune")(function* (now: number) {
++     const due = yield* Ref.modify(lastPrunedAt, (last) =>
++@@ -305,7 +323,33 @@ const make = Effect.gen(function* () {
++     } satisfies InferenceThreadLastRequest;
++   });
++ 
++-  return InferenceRequestLog.of({ record, summarize, latestForThread });
+++  const latestStatusForThread = Effect.fn("InferenceRequestLog.latestStatusForThread")(function* (
+++    threadId: ThreadId,
+++  ) {
+++    const rows = yield* sql`
+++      SELECT status FROM inference_requests
+++      WHERE thread_id = ${threadId}
+++      ORDER BY received_at DESC
+++      LIMIT 1
+++    `.pipe(
+++      Effect.flatMap(decodeStatuses),
+++      Effect.catchCause((cause) =>
+++        Effect.logError("could not read a thread's inference status", { cause }).pipe(Effect.as([])),
+++      ),
+++    );
+++    return rows[0]?.status ?? null;
+++  });
+++
+++  return InferenceRequestLog.of({
+++    record,
+++    summarize,
+++    latestForThread,
+++    latestStatusForThread,
+++    progressStart: (input) => progress.start(input),
+++    progressDelta: (requestId, channel, text, at) => progress.delta(requestId, channel, text, at),
+++    progressFinish: (requestId) => progress.finish(requestId),
+++    progressForThread: (threadId) => progress.forThread(threadId),
+++  });
++ });
++ 
++ export const layer = Layer.effect(InferenceRequestLog, make);
++diff --git a/apps/server/src/ws.test.ts b/apps/server/src/ws.test.ts
++index 65e6035c..73036d70 100644
++--- a/apps/server/src/ws.test.ts
+++++ b/apps/server/src/ws.test.ts
++@@ -879,6 +879,11 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
++       record: () => Effect.void,
++       summarize: () => Effect.die("unused"),
++       latestForThread: () => Effect.succeed(null),
+++      latestStatusForThread: () => Effect.succeed(null),
+++      progressStart: () => {},
+++      progressDelta: () => {},
+++      progressFinish: () => {},
+++      progressForThread: () => [],
++     }),
++   ),
++   Layer.succeed(
++@@ -1127,7 +1132,13 @@ it.effect.each([
++           streamChanges: Stream.never,
++         }),
++         Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
++-        Layer.mock(InferenceRequests.InferenceRequestLog)({}),
+++        Layer.mock(InferenceRequests.InferenceRequestLog)({
+++          latestStatusForThread: () => Effect.succeed(null),
+++          progressStart: () => {},
+++          progressDelta: () => {},
+++          progressFinish: () => {},
+++          progressForThread: () => [],
+++        }),
++         Layer.mock(InferenceStops.InferenceStops)({}),
++         Layer.mock(InferenceImageChecks.InferenceImageChecks)({}),
++         Layer.mock(InferenceDiscovery.InferenceDiscovery)({}),
++@@ -1549,7 +1560,13 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
++         streamChanges: Stream.make([]),
++         refresh: Effect.void,
++       }),
++-      Layer.mock(InferenceRequests.InferenceRequestLog)({}),
+++      Layer.mock(InferenceRequests.InferenceRequestLog)({
+++        latestStatusForThread: () => Effect.succeed(null),
+++        progressStart: () => {},
+++        progressDelta: () => {},
+++        progressFinish: () => {},
+++        progressForThread: () => [],
+++      }),
++       Layer.mock(InferenceStops.InferenceStops)({}),
++       Layer.mock(InferenceImageChecks.InferenceImageChecks)({}),
++       Layer.mock(InferenceDiscovery.InferenceDiscovery)({}),
++@@ -2307,7 +2324,13 @@ it.effect("a publish whose push fails still refreshes the new remote", () =>
++       Layer.mock(ExternalLauncher.ExternalLauncher)({}),
++       Layer.mock(ProviderRegistry.ProviderRegistry)({}),
++       Layer.mock(UsageLimitSources.UsageLimitSources)({}),
++-      Layer.mock(InferenceRequests.InferenceRequestLog)({}),
+++      Layer.mock(InferenceRequests.InferenceRequestLog)({
+++        latestStatusForThread: () => Effect.succeed(null),
+++        progressStart: () => {},
+++        progressDelta: () => {},
+++        progressFinish: () => {},
+++        progressForThread: () => [],
+++      }),
++       Layer.mock(InferenceStops.InferenceStops)({}),
++       Layer.mock(InferenceImageChecks.InferenceImageChecks)({}),
++       Layer.mock(InferenceDiscovery.InferenceDiscovery)({}),
++diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
++index faf953e1..a94d5e11 100644
++--- a/apps/server/src/ws.ts
+++++ b/apps/server/src/ws.ts
++@@ -2492,7 +2492,25 @@ export const layerWsRpc = (
++           ),
++         [WS_METHODS.serverGetInferenceUsage]: (input) => inferenceRequests.summarize(input.window),
++         [WS_METHODS.serverGetThreadInferenceRequest]: (input) =>
++-          inferenceRequests.latestForThread(input.threadId).pipe(Effect.map((last) => ({ last }))),
+++          Effect.gen(function* () {
+++            const active = inferenceRequests.progressForThread(input.threadId);
+++            if (active.length > 0) {
+++              return {
+++                activityRunId: input.activityRunId ?? null,
+++                active,
+++                last: null,
+++                lastStatus: null,
+++              };
+++            }
+++            const last = yield* inferenceRequests.latestForThread(input.threadId);
+++            const lastStatus = yield* inferenceRequests.latestStatusForThread(input.threadId);
+++            return {
+++              activityRunId: input.activityRunId ?? null,
+++              active,
+++              last,
+++              lastStatus,
+++            };
+++          }),
++         [WS_METHODS.serverRefreshInferenceServers]: (input) =>
++           inferenceServers
++             .refresh(input.id)
++diff --git a/apps/web/src/components/M3PluginSlotHost.tsx b/apps/web/src/components/M3PluginSlotHost.tsx
++index be404b4b..ea2ffee1 100644
++--- a/apps/web/src/components/M3PluginSlotHost.tsx
+++++ b/apps/web/src/components/M3PluginSlotHost.tsx
++@@ -1,8 +1,16 @@
++ import { T, Var, useGT } from "gt-react";
+++import type { ScopedThreadRef } from "@t3tools/contracts";
+++import * as Option from "effect/Option";
++ import { useEffect, useRef, useState } from "react";
++ 
+++import { useEnvironmentQuery } from "../state/query";
+++import { serverEnvironment } from "../state/server";
+++import { useEnvironmentThread } from "../state/threads";
+++
++ const M3_PLUGIN_BRIDGE_VERSION = 1 as const;
++ const API_BASE = "/api/m3-plugins";
+++const STRATA_BRIDGE_PLUGIN_ID = "m3code-strata-bridge";
+++const STRATA_MODEL_ID = "Unsloth-Qwen3.8-Flash-Next-UD-IQ4_XS-v3.1-basalt";
++ 
++ type M3PluginSlot = "sidebar-tab" | "right-panel" | "thread-toolbar" | "modal";
++ 
++@@ -77,13 +85,56 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
++   };
++ }
++ 
+++function sendPluginEvent(
+++  plugins: ReadonlyArray<M3PluginRecord>,
+++  frames: ReadonlyMap<string, { readonly pluginId: string; readonly frame: HTMLIFrameElement }>,
+++  eventName: string,
+++  payload: Record<string, unknown>,
+++) {
+++  const message = buildBridgeEvent(eventName, payload);
+++  for (const plugin of plugins) {
+++    if (!plugin.enabled) continue;
+++    if (
+++      (eventName === "thread:selected" || eventName === "inference:progress") &&
+++      plugin.manifest.id !== STRATA_BRIDGE_PLUGIN_ID
+++    ) {
+++      continue;
+++    }
+++    if (
+++      plugin.manifest.subscriptions.length > 0 &&
+++      !plugin.manifest.subscriptions.includes(eventName) &&
+++      !plugin.manifest.subscriptions.includes("*")
+++    ) {
+++      continue;
+++    }
+++    for (const entry of frames.values()) {
+++      if (entry.pluginId === plugin.manifest.id) entry.frame.contentWindow?.postMessage(message, "*");
+++    }
+++  }
+++}
+++
+++function slotEntryUrl(entryUrl: string, slot: M3PluginSlot): string {
+++  const url = new URL(entryUrl, window.location.href);
+++  url.searchParams.set("m3_plugin_slot", slot);
+++  return url.toString();
+++}
+++
++ /**
++  * Single-line integration seam for `apps/web/src/routes/_chat.tsx`.
++  * Renders sandboxed `<iframe>` slots (`sidebar-tab`, `right-panel`, `thread-toolbar`, `modal`),
++  * manages the versioned `postMessage` Event Bridge, and provides a self-contained Plugin Manager.
++  */
++-export function M3PluginSlotHost() {
+++export function M3PluginSlotHost({
+++  threadRef,
+++}: {
+++  readonly threadRef: ScopedThreadRef | null;
+++}) {
++   const gt = useGT();
+++  const threadState = useEnvironmentThread(
+++    threadRef?.environmentId ?? null,
+++    threadRef?.threadId ?? null,
+++  );
+++  const currentThread = Option.getOrNull(threadState.data)?.thread ?? null;
++   const [plugins, setPlugins] = useState<ReadonlyArray<M3PluginRecord>>([]);
++   const [pluginsDir, setPluginsDir] = useState<string>("~/.m3/plugins");
++   const [managerOpen, setManagerOpen] = useState(false);
++@@ -94,8 +145,26 @@ export function M3PluginSlotHost() {
++   const [installLink, setInstallLink] = useState(false);
++   const [busy, setBusy] = useState(false);
++   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+++  const strataPluginEnabled = plugins.some(
+++    (plugin) => plugin.manifest.id === STRATA_BRIDGE_PLUGIN_ID && plugin.enabled,
+++  );
+++  const inferenceProgressQuery = useEnvironmentQuery(
+++    !strataPluginEnabled ||
+++      threadRef === null ||
+++      currentThread?.modelSelection.model !== STRATA_MODEL_ID
+++      ? null
+++      : serverEnvironment.getThreadInferenceProgress({
+++          environmentId: threadRef.environmentId,
+++          input: {
+++            threadId: threadRef.threadId,
+++            activityRunId: currentThread.activeRunId,
+++          },
+++        }),
+++  );
++ 
++-  const iframeRefs = useRef<Map<string, HTMLIFrameElement>>(new Map());
+++  const iframeRefs = useRef<Map<string, { readonly pluginId: string; readonly frame: HTMLIFrameElement }>>(
+++    new Map(),
+++  );
++ 
++   const fetchPlugins = async () => {
++     try {
++@@ -130,26 +199,59 @@ export function M3PluginSlotHost() {
++   }, []);
++ 
++   const broadcastEvent = (eventName: string, payload: Record<string, unknown>) => {
++-    const message = buildBridgeEvent(eventName, payload);
++-    for (const plugin of plugins) {
++-      if (!plugin.enabled) continue;
++-      if (
++-        plugin.manifest.subscriptions.length > 0 &&
++-        !plugin.manifest.subscriptions.includes(eventName) &&
++-        !plugin.manifest.subscriptions.includes("*")
++-      ) {
++-        continue;
++-      }
++-      const frame = iframeRefs.current.get(plugin.manifest.id);
++-      frame?.contentWindow?.postMessage(message, "*");
++-    }
+++    sendPluginEvent(plugins, iframeRefs.current, eventName, payload);
++   };
++ 
+++  useEffect(() => {
+++    const theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
+++    sendPluginEvent(plugins, iframeRefs.current, "thread:selected", {
+++      ...(currentThread && threadRef
+++        ? {
+++            environmentId: threadRef.environmentId,
+++            threadId: currentThread.id,
+++            providerInstanceId: currentThread.providerInstanceId,
+++            modelId: currentThread.modelSelection.model,
+++            activeRunId: currentThread.activeRunId,
+++          }
+++        : { threadId: null, providerInstanceId: null, modelId: null }),
+++      theme,
+++    });
+++  }, [
+++    currentThread?.activeRunId,
+++    currentThread?.id,
+++    currentThread?.modelSelection.model,
+++    currentThread?.providerInstanceId,
+++    plugins,
+++    threadRef?.environmentId,
+++  ]);
+++
+++  useEffect(() => {
+++    sendPluginEvent(plugins, iframeRefs.current, "inference:progress", {
+++      threadId: currentThread?.id ?? null,
+++      modelId: currentThread?.modelSelection.model ?? null,
+++      providerInstanceId: currentThread?.providerInstanceId ?? null,
+++      result: inferenceProgressQuery.data ?? null,
+++    });
+++  }, [
+++    currentThread?.id,
+++    currentThread?.modelSelection.model,
+++    currentThread?.providerInstanceId,
+++    inferenceProgressQuery.data,
+++    plugins,
+++  ]);
+++
++   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window postMessage listener for sandboxed plugin iframes
++   useEffect(() => {
++     const handleMessage = (event: MessageEvent) => {
++       if (!isBridgeCommand(event.data)) return;
++       const msg = event.data;
+++      const sourcePlugin = plugins.find(
+++        (plugin) =>
+++          Array.from(iframeRefs.current.values()).some(
+++            (entry) =>
+++              entry.pluginId === plugin.manifest.id && entry.frame.contentWindow === event.source,
+++          ),
+++      );
++       const reply = (
++         outcome:
++           | { readonly ok: true; readonly result?: unknown }
++@@ -174,6 +276,21 @@ export function M3PluginSlotHost() {
++             result: {
++               url: window.location.href,
++               pathname: window.location.pathname,
+++              thread:
+++                sourcePlugin?.manifest.id === STRATA_BRIDGE_PLUGIN_ID && currentThread && threadRef
+++                  ? {
+++                      environmentId: threadRef.environmentId,
+++                      threadId: currentThread.id,
+++                      providerInstanceId: currentThread.providerInstanceId,
+++                      modelId: currentThread.modelSelection.model,
+++                      activeRunId: currentThread.activeRunId,
+++                    }
+++                  : null,
+++              inferenceProgress:
+++                sourcePlugin?.manifest.id === STRATA_BRIDGE_PLUGIN_ID
+++                  ? inferenceProgressQuery.data ?? null
+++                  : null,
+++              theme: document.documentElement.classList.contains("dark") ? "dark" : "light",
++             },
++           });
++           break;
++@@ -204,7 +321,16 @@ export function M3PluginSlotHost() {
++ 
++     window.addEventListener("message", handleMessage);
++     return () => window.removeEventListener("message", handleMessage);
++-  }, [plugins]);
+++  }, [
+++    currentThread?.activeRunId,
+++    currentThread?.id,
+++    currentThread?.modelSelection.model,
+++    currentThread?.providerInstanceId,
+++    inferenceProgressQuery.data,
+++    plugins,
+++    threadRef?.environmentId,
+++    threadRef?.threadId,
+++  ]);
++ 
++   const activePlugins = plugins.filter((p) => p.enabled && p.entryUrl !== null);
++   const pluginsForSlot = (slot: M3PluginSlot) =>
++@@ -219,9 +345,10 @@ export function M3PluginSlotHost() {
++   const activeTabPlugin = sidebarTabPlugins.find((p) => p.manifest.id === activeTabPluginId);
++   const activeModalPlugin = modalPlugins.find((p) => p.manifest.id === activeModalPluginId);
++ 
++-  const registerIframe = (pluginId: string) => (el: HTMLIFrameElement | null) => {
++-    if (el) iframeRefs.current.set(pluginId, el);
++-    else iframeRefs.current.delete(pluginId);
+++  const registerIframe = (pluginId: string, slot: M3PluginSlot) => (el: HTMLIFrameElement | null) => {
+++    const key = `${pluginId}:${slot}`;
+++    if (el) iframeRefs.current.set(key, { pluginId, frame: el });
+++    else iframeRefs.current.delete(key);
++   };
++ 
++   const handleInstall = async () => {
++@@ -333,9 +460,9 @@ export function M3PluginSlotHost() {
++           {toolbarPlugins.map((plugin) => (
++             <iframe
++               key={plugin.manifest.id}
++-              ref={registerIframe(plugin.manifest.id)}
+++              ref={registerIframe(plugin.manifest.id, "thread-toolbar")}
++               title={plugin.manifest.name}
++-              src={plugin.entryUrl ?? undefined}
+++              src={plugin.entryUrl ? slotEntryUrl(plugin.entryUrl, "thread-toolbar") : undefined}
++               sandbox="allow-scripts allow-forms allow-same-origin"
++               style={{
++                 height: 32,
++@@ -390,9 +517,9 @@ export function M3PluginSlotHost() {
++             </button>
++           </div>
++           <iframe
++-            ref={registerIframe(activeRightPlugin.manifest.id)}
+++            ref={registerIframe(activeRightPlugin.manifest.id, "right-panel")}
++             title={activeRightPlugin.manifest.name}
++-            src={activeRightPlugin.entryUrl}
+++            src={slotEntryUrl(activeRightPlugin.entryUrl, "right-panel")}
++             sandbox="allow-scripts allow-forms allow-same-origin"
++             style={{ flex: 1, width: "100%", border: 0 }}
++           />
++@@ -436,7 +563,7 @@ export function M3PluginSlotHost() {
++             </button>
++           </div>
++           <iframe
++-            ref={registerIframe(activeTabPlugin.manifest.id)}
+++            ref={registerIframe(activeTabPlugin.manifest.id, "sidebar-tab")}
++             title={activeTabPlugin.manifest.name}
++             src={activeTabPlugin.entryUrl}
++             sandbox="allow-scripts allow-forms allow-same-origin"
++@@ -494,7 +621,7 @@ export function M3PluginSlotHost() {
++               </button>
++             </div>
++             <iframe
++-              ref={registerIframe(activeModalPlugin.manifest.id)}
+++              ref={registerIframe(activeModalPlugin.manifest.id, "modal")}
++               title={activeModalPlugin.manifest.name}
++               src={activeModalPlugin.entryUrl}
++               sandbox="allow-scripts allow-forms allow-same-origin"
++diff --git a/apps/web/src/routes/_chat.tsx b/apps/web/src/routes/_chat.tsx
++index a9784d60..419eae92 100644
++--- a/apps/web/src/routes/_chat.tsx
+++++ b/apps/web/src/routes/_chat.tsx
++@@ -27,7 +27,11 @@ function ChatRouteLayout() {
++       )}
++       {modalOpen ? <Outlet /> : null}
++       <GlobalVoiceInputIndicator hidden={modalOpen} />
++-      <M3PluginSlotHost />
+++      <M3PluginSlotHost
+++        threadRef={
+++          shownTarget?.kind === "server" && !modalOpen ? shownTarget.threadRef : null
+++        }
+++      />
++     </>
++   );
++ }
++diff --git a/m3/plugin-host/manifest.ts b/m3/plugin-host/manifest.ts
++index 5dc348af..d0fe5d7d 100644
++--- a/m3/plugin-host/manifest.ts
+++++ b/m3/plugin-host/manifest.ts
++@@ -5,6 +5,7 @@ export type M3PluginSlot = (typeof M3_PLUGIN_SLOTS)[number];
++ export const M3_PLUGIN_EVENTS = [
++   "thread:updated",
++   "thread:selected",
+++  "inference:progress",
++   "agent:spawned",
++   "agent:status",
++   "message:sent",
++diff --git a/packages/client-runtime/src/state/server.ts b/packages/client-runtime/src/state/server.ts
++index a793d731..1e646ba5 100644
++--- a/packages/client-runtime/src/state/server.ts
+++++ b/packages/client-runtime/src/state/server.ts
++@@ -1930,6 +1930,12 @@ export function createServerEnvironmentAtoms<R, E>(
++         key: ({ environmentId, input }) => JSON.stringify([environmentId, input.threadId]),
++       },
++     }),
+++    getThreadInferenceProgress: createEnvironmentRpcQueryAtomFamily(runtime, {
+++      label: "environment-data:server:thread-inference-progress",
+++      tag: WS_METHODS.serverGetThreadInferenceRequest,
+++      refreshIntervalMs: 500,
+++      isFinal: (result) => result.active.length === 0 && result.activityRunId === null,
+++    }),
++     updateProvider: createEnvironmentRpcCommand(runtime, {
++       label: "environment-data:server:update-provider",
++       tag: WS_METHODS.serverUpdateProvider,
++diff --git a/packages/contracts/src/inference.ts b/packages/contracts/src/inference.ts
++index 74a080a3..9ed3f577 100644
++--- a/packages/contracts/src/inference.ts
+++++ b/packages/contracts/src/inference.ts
++@@ -1,5 +1,5 @@
++ import * as Schema from "effect/Schema";
++-import { IsoDateTime, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+++import { IsoDateTime, NonNegativeInt, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
++ 
++ const INFERENCE_SERVER_ID_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
++ 
++@@ -228,6 +228,32 @@ export const InferenceThreadLastRequest = Schema.Struct({
++ });
++ export type InferenceThreadLastRequest = typeof InferenceThreadLastRequest.Type;
++ 
+++/** Short-lived counts observed from streamed output; these are estimates, not tokenizer counts. */
+++export const InferenceThreadProgress = Schema.Struct({
+++  requestId: Schema.String,
+++  serverId: InferenceServerId,
+++  model: TrimmedNonEmptyString,
+++  purpose: InferenceRequestPurpose,
+++  runId: Schema.NullOr(RunId),
+++  startedAt: Schema.Number,
+++  firstContentAt: Schema.NullOr(Schema.Number),
+++  firstAnswerAt: Schema.NullOr(Schema.Number),
+++  answerTokensApprox: Schema.Number,
+++  reasoningTokensApprox: Schema.Number,
+++  toolTokensApprox: Schema.Number,
+++  answerTokensPerSecond3sApprox: Schema.Number,
+++  answerTokensPerSecondAvgApprox: Schema.Number,
+++});
+++export type InferenceThreadProgress = typeof InferenceThreadProgress.Type;
+++
+++export const InferenceThreadProgressResult = Schema.Struct({
+++  activityRunId: Schema.NullOr(RunId),
+++  active: Schema.Array(InferenceThreadProgress),
+++  last: Schema.NullOr(InferenceThreadLastRequest),
+++  lastStatus: Schema.NullOr(Schema.Literals(["completed", "failed", "cancelled", "rejected"])),
+++});
+++export type InferenceThreadProgressResult = typeof InferenceThreadProgressResult.Type;
+++
++ export const InferenceImageCheckInput = Schema.Struct({
++   serverId: InferenceServerId,
++   model: TrimmedNonEmptyString,
++diff --git a/packages/contracts/src/rpc.ts b/packages/contracts/src/rpc.ts
++index b84d2dc4..5be98d0e 100644
++--- a/packages/contracts/src/rpc.ts
+++++ b/packages/contracts/src/rpc.ts
++@@ -5,7 +5,7 @@ import {
++   InferenceImageCheckResult,
++   InferenceServerId,
++   InferenceServerSnapshot,
++-  InferenceThreadLastRequest,
+++  InferenceThreadProgressResult,
++   InferenceThreadStop,
++   InferenceUsageSummary,
++   InferenceUsageWindow,
++@@ -72,7 +72,7 @@ import * as Schema from "effect/Schema";
++ import * as Rpc from "effect/rpc/Rpc";
++ import * as RpcGroup from "effect/rpc/RpcGroup";
++ import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
++-import { IsoDateTime, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+++import { IsoDateTime, NonNegativeInt, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
++ import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
++ import { SecretReference } from "./secretReference.ts";
++ import {
++@@ -805,8 +805,11 @@ const WsServerGetInferenceUsageRpc = Rpc.make(WS_METHODS.serverGetInferenceUsage
++ });
++ 
++ const WsServerGetThreadInferenceRequestRpc = Rpc.make(WS_METHODS.serverGetThreadInferenceRequest, {
++-  payload: Schema.Struct({ threadId: ThreadId }),
++-  success: Schema.Struct({ last: Schema.NullOr(InferenceThreadLastRequest) }),
+++  payload: Schema.Struct({
+++    threadId: ThreadId,
+++    activityRunId: Schema.optional(Schema.NullOr(RunId)),
+++  }),
+++  success: InferenceThreadProgressResult,
++   error: Schema.Union([EnvironmentAuthorizationError]),
++ });
++ 
++diff --git a/apps/server/src/inference/InferenceProgress.ts b/apps/server/src/inference/InferenceProgress.ts
++new file mode 100644
++index 00000000..ce0ecf06
++--- /dev/null
+++++ b/apps/server/src/inference/InferenceProgress.ts
++@@ -0,0 +1,103 @@
+++import type { InferenceServerId, InferenceRequestPurpose, RunId, ThreadId } from "@t3tools/contracts";
+++
+++export type InferenceDeltaChannel = "answer" | "reasoning" | "tool";
+++const WIDE_CHARACTER = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u;
+++
+++export interface InferenceProgressSnapshot {
+++  requestId: string;
+++  serverId: InferenceServerId;
+++  model: string;
+++  purpose: InferenceRequestPurpose;
+++  runId: RunId | null;
+++  startedAt: number;
+++  firstContentAt: number | null;
+++  firstAnswerAt: number | null;
+++  answerTokensApprox: number;
+++  reasoningTokensApprox: number;
+++  toolTokensApprox: number;
+++  answerTokensPerSecond3sApprox: number;
+++  answerTokensPerSecondAvgApprox: number;
+++}
+++
+++interface ActiveProgress extends InferenceProgressSnapshot {
+++  threadId: ThreadId;
+++  answerSamples: Array<{ readonly at: number; readonly tokens: number }>;
+++}
+++
+++export interface InferenceProgressStart {
+++  readonly requestId: string;
+++  readonly threadId: ThreadId;
+++  readonly serverId: InferenceServerId;
+++  readonly model: string;
+++  readonly purpose: InferenceRequestPurpose;
+++  readonly runId: RunId | null;
+++  readonly startedAt: number;
+++}
+++
+++export function estimateTokenCount(text: string): number {
+++  let wideCharacters = 0;
+++  let otherCharacters = 0;
+++  for (const character of text) {
+++    if (WIDE_CHARACTER.test(character)) {
+++      wideCharacters += 1;
+++    } else {
+++      otherCharacters += 1;
+++    }
+++  }
+++  return wideCharacters + otherCharacters / 4;
+++}
+++
+++export class InferenceProgressTracker {
+++  private readonly active = new Map<string, ActiveProgress>();
+++
+++  start(input: InferenceProgressStart): void {
+++    this.active.set(input.requestId, {
+++      ...input,
+++      firstContentAt: null,
+++      firstAnswerAt: null,
+++      answerTokensApprox: 0,
+++      reasoningTokensApprox: 0,
+++      toolTokensApprox: 0,
+++      answerTokensPerSecond3sApprox: 0,
+++      answerTokensPerSecondAvgApprox: 0,
+++      answerSamples: [],
+++    });
+++  }
+++
+++  delta(requestId: string, channel: InferenceDeltaChannel, text: string, at: number): void {
+++    const progress = this.active.get(requestId);
+++    if (!progress || text.length === 0) return;
+++    const tokens = estimateTokenCount(text);
+++    progress.firstContentAt ??= at;
+++    if (channel === "answer") {
+++      progress.firstAnswerAt ??= at;
+++      progress.answerTokensApprox += tokens;
+++      progress.answerSamples.push({ at, tokens });
+++      while (progress.answerSamples.length > 256) progress.answerSamples.shift();
+++      const cutoff = at - 3_000;
+++      while (progress.answerSamples.length > 0 && progress.answerSamples[0]!.at < cutoff) {
+++        progress.answerSamples.shift();
+++      }
+++      const first = progress.answerSamples[0];
+++      const elapsed = first === undefined ? 500 : Math.min(3_000, Math.max(500, at - first.at));
+++      const sampleTokens = progress.answerSamples.reduce((sum, item) => sum + item.tokens, 0);
+++      progress.answerTokensPerSecond3sApprox = sampleTokens / (elapsed / 1_000);
+++      progress.answerTokensPerSecondAvgApprox =
+++        progress.answerTokensApprox / (Math.max(500, at - progress.firstAnswerAt) / 1_000);
+++    } else if (channel === "reasoning") {
+++      progress.reasoningTokensApprox += tokens;
+++    } else {
+++      progress.toolTokensApprox += tokens;
+++    }
+++  }
+++
+++  finish(requestId: string): void {
+++    this.active.delete(requestId);
+++  }
+++
+++  forThread(threadId: ThreadId): ReadonlyArray<InferenceProgressSnapshot> {
+++    return [...this.active.values()]
+++      .filter((item) => item.threadId === threadId)
+++      .map(({ threadId: _threadId, answerSamples: _answerSamples, ...snapshot }) => snapshot);
+++  }
+++}
++
++diff --git a/apps/server/src/inference/InferenceProgress.test.ts b/apps/server/src/inference/InferenceProgress.test.ts
++new file mode 100644
++index 00000000..700a0d26
++--- /dev/null
+++++ b/apps/server/src/inference/InferenceProgress.test.ts
++@@ -0,0 +1,48 @@
+++import { InferenceServerId, RunId, ThreadId } from "@t3tools/contracts";
+++import { describe, expect, it } from "@effect/vitest";
+++
+++import { InferenceProgressTracker, estimateTokenCount } from "./InferenceProgress.ts";
+++
+++const makeProgress = (requestId: string, threadId: string) => ({
+++  requestId,
+++  threadId: ThreadId.make(threadId),
+++  serverId: InferenceServerId.make("strata-friend"),
+++  model: "qwen-flash",
+++  purpose: "interactive" as const,
+++  runId: RunId.make(`run-${requestId}`),
+++  startedAt: 1_000,
+++});
+++
+++describe("InferenceProgressTracker", () => {
+++  it("keeps answer, reasoning, and tool estimates separate and excludes stale deltas", () => {
+++    const tracker = new InferenceProgressTracker();
+++    tracker.start(makeProgress("one", "thread-a"));
+++    tracker.delta("one", "answer", "abcd", 1_500);
+++    tracker.delta("one", "reasoning", "think", 1_700);
+++    tracker.delta("one", "tool", "{\"cmd\":1}", 1_800);
+++    tracker.delta("one", "answer", "efgh", 4_600);
+++
+++    const [progress] = tracker.forThread(ThreadId.make("thread-a"));
+++    expect(progress?.answerTokensApprox).toBe(2);
+++    expect(progress?.reasoningTokensApprox).toBe(1.25);
+++    expect(progress?.toolTokensApprox).toBe(2.25);
+++    expect(progress?.answerTokensPerSecond3sApprox).toBe(2);
+++    expect(progress?.firstContentAt).toBe(1_500);
+++  });
+++
+++  it("isolates threads and clears cancelled requests", () => {
+++    const tracker = new InferenceProgressTracker();
+++    tracker.start(makeProgress("one", "thread-a"));
+++    tracker.start(makeProgress("two", "thread-b"));
+++    tracker.delta("one", "answer", "abcd", 1_500);
+++    tracker.finish("one");
+++
+++    expect(tracker.forThread(ThreadId.make("thread-a"))).toEqual([]);
+++    expect(tracker.forThread(ThreadId.make("thread-b"))).toHaveLength(1);
+++  });
+++
+++  it("labels token estimates from text shape rather than SSE event count", () => {
+++    expect(estimateTokenCount("abcd")).toBe(1);
+++    expect(estimateTokenCount("猫")).toBe(1);
+++  });
+++});
+diff --git a/m3code-strata-bridge/package.json b/m3code-strata-bridge/package.json
+new file mode 100644
+index 00000000..9fe27fdd
+--- /dev/null
++++ b/m3code-strata-bridge/package.json
+@@ -0,0 +1,9 @@
++{
++    "name": "m3code-strata-bridge",
++    "version": "0.1.0",
++    "private": true,
++    "type": "module",
++    "scripts": {
++        "test": "node --test"
++    }
++}
+diff --git a/m3code-strata-bridge/plugin.json b/m3code-strata-bridge/plugin.json
+new file mode 100644
+index 00000000..5d72ea28
+--- /dev/null
++++ b/m3code-strata-bridge/plugin.json
+@@ -0,0 +1,15 @@
++{
++    "id": "m3code-strata-bridge",
++    "name": "Strata-friend Bridge",
++    "version": "0.1.0",
++    "description": "Cloudflare Access proxy and per-thread inference speed for Strata-friend.",
++    "author": "Local",
++    "runtime": {
++        "type": "sidecar",
++        "command": "node",
++        "args": ["src/server.js"],
++        "healthPath": "/health"
++    },
++    "slots": ["thread-toolbar", "right-panel"],
++    "subscriptions": ["thread:selected", "inference:progress"]
++}
+diff --git a/m3code-strata-bridge/src/app.js b/m3code-strata-bridge/src/app.js
+new file mode 100644
+index 00000000..d1b970fa
+--- /dev/null
++++ b/m3code-strata-bridge/src/app.js
+@@ -0,0 +1,158 @@
++import { selectThreadMetrics } from "./metrics.js";
++import { SpeedMeter } from "./speed-meter.js";
++
++const DEFAULTS = {
++    serverId: "strata-friend",
++    modelId: "Unsloth-Qwen3.8-Flash-Next-UD-IQ4_XS-v3.1-basalt",
++    providerInstanceId: "",
++};
++const storageKey = "m3code-strata-bridge.settings.v1";
++const slot = new URLSearchParams(window.location.search).get("m3_plugin_slot") ?? "thread-toolbar";
++const speedElement = document.querySelector("#speed");
++const settingsElement = document.querySelector("#settings");
++const speedMeter = new SpeedMeter();
++let thread = null;
++let result = null;
++let config = { ...DEFAULTS };
++let proxyConfigured = false;
++let hasSavedSettings = false;
++
++function loadSettings() {
++    try {
++        const raw = localStorage.getItem(storageKey);
++        const saved = JSON.parse(raw ?? "{}");
++        hasSavedSettings = Boolean(raw && saved && typeof saved === "object");
++        config = {
++            serverId: String(saved.serverId ?? DEFAULTS.serverId).trim(),
++            modelId: String(saved.modelId ?? DEFAULTS.modelId).trim(),
++            providerInstanceId: String(saved.providerInstanceId ?? "").trim(),
++        };
++    } catch {
++        config = { ...DEFAULTS };
++        hasSavedSettings = false;
++    }
++    document.querySelector("#server-id").value = config.serverId;
++    document.querySelector("#model-id").value = config.modelId;
++    document.querySelector("#provider-id").value = config.providerInstanceId;
++}
++
++function render() {
++    const metric = selectThreadMetrics(thread, result, config, speedMeter);
++    if (!metric) {
++        speedElement.textContent = "";
++        speedElement.title = "";
++        return;
++    }
++    if (metric.state === "waiting") {
++        speedElement.textContent = "";
++        speedElement.title = "Waiting for generated content";
++        return;
++    }
++    if (metric.state === "multiple") {
++        speedElement.textContent = "Multiple streams";
++        speedElement.title = "More than one Strata inference request is active for this thread.";
++        return;
++    }
++    if (metric.state === "streaming") {
++        const average = metric.averageTokensPerSecondApprox;
++        speedElement.textContent = `⚡ ~${metric.tokensPerSecondApprox.toFixed(1)} tok/s${average === null ? "" : `  Avg ~${average.toFixed(1)}`}`;
++        speedElement.title = [
++            "Estimated answer-token speed observed by the M3 Gateway.",
++            `Reasoning tokens (estimate): ${metric.reasoningTokensApprox.toFixed(1)}`,
++            `Tool tokens (estimate): ${metric.toolTokensApprox.toFixed(1)}`,
++        ].join("\n");
++        return;
++    }
++    if (metric.tokensPerSecond === null) {
++        speedElement.textContent = "Avg —";
++        speedElement.title = "The server did not report enough usage data to calculate an average.";
++        return;
++    }
++    speedElement.textContent = `Avg ${metric.tokensPerSecond.toFixed(1)} tok/s`;
++    speedElement.title = "Server-reported output tokens divided by M3 Gateway decode time.";
++}
++
++function showThread(payload) {
++    thread = payload?.threadId ? payload : null;
++    result = null;
++    speedMeter.reset();
++    document.querySelector("#thread-info").textContent = thread
++        ? `Provider: ${thread.providerInstanceId} · Model: ${thread.modelId}`
++        : "Open a thread to inspect its provider and model ID.";
++    render();
++}
++
++function updateProgress(payload) {
++    if (payload?.threadId !== thread?.threadId || payload?.modelId !== thread?.modelId) return;
++    result = payload.result;
++    render();
++}
++
++function refreshTheme() {
++    try {
++        document.body.dataset.theme = window.parent.document.documentElement.classList.contains("dark")
++            ? "dark"
++            : "light";
++    } catch {
++        document.body.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
++    }
++}
++
++async function start() {
++    document.body.dataset.slot = slot;
++    const settingsButton = document.querySelector("#settings-button");
++    settingsButton.hidden = slot !== "thread-toolbar";
++    settingsElement.hidden = slot === "thread-toolbar";
++    loadSettings();
++    refreshTheme();
++    try {
++        const serverConfig = await fetch("./config", { cache: "no-store" }).then((response) => response.json());
++        config = {
++            serverId: hasSavedSettings ? config.serverId : serverConfig.serverId,
++            modelId: hasSavedSettings ? config.modelId : serverConfig.modelId,
++            providerInstanceId: hasSavedSettings ? config.providerInstanceId : serverConfig.providerInstanceId,
++        };
++        document.querySelector("#server-id").value = config.serverId;
++        document.querySelector("#model-id").value = config.modelId;
++        document.querySelector("#provider-id").value = config.providerInstanceId;
++        proxyConfigured = serverConfig.proxyConfigured === true;
++    } catch {
++        proxyConfigured = false;
++    }
++    document.querySelector("#proxy-status").textContent = proxyConfigured
++        ? "Proxy ready"
++        : "Proxy credentials unavailable";
++
++    M3Plugin.on("thread:selected", showThread);
++    M3Plugin.on("inference:progress", updateProgress);
++    const ready = await M3Plugin.ready().catch(() => null);
++    showThread(ready?.thread);
++    result = ready?.inferenceProgress ?? null;
++    render();
++
++    try {
++        const observer = new MutationObserver(refreshTheme);
++        observer.observe(window.parent.document.documentElement, {
++            attributes: true,
++            attributeFilter: ["class"],
++        });
++    } catch {
++        // The system color scheme remains a usable fallback for an isolated preview.
++    }
++}
++
++document.querySelector("#settings-button").addEventListener("click", () => {
++    settingsElement.hidden = !settingsElement.hidden;
++});
++document.querySelector("#save").addEventListener("click", () => {
++    config = {
++        serverId: document.querySelector("#server-id").value.trim(),
++        modelId: document.querySelector("#model-id").value.trim(),
++        providerInstanceId: document.querySelector("#provider-id").value.trim(),
++    };
++    localStorage.setItem(storageKey, JSON.stringify(config));
++    settingsElement.hidden = true;
++    render();
++});
++
++void start();
+diff --git a/m3code-strata-bridge/src/auth-proxy.js b/m3code-strata-bridge/src/auth-proxy.js
+new file mode 100644
+index 00000000..05b9b3a3
+--- /dev/null
++++ b/m3code-strata-bridge/src/auth-proxy.js
+@@ -0,0 +1,147 @@
++import https from "node:https";
++import { timingSafeEqual } from "node:crypto";
++
++const UPSTREAM_HOST = "strata.xn--b1agmpo1e.com";
++const UPSTREAM_PREFIX = "/v1";
++const ROUTES = new Set([
++    "/v1/models",
++    "/v1/responses",
++    "/v1/chat/completions",
++    "/v1/completions",
++    "/v1/messages",
++]);
++const RESPONSE_HEADERS = [
++    "cache-control",
++    "content-type",
++    "retry-after",
++    "openai-processing-ms",
++    "x-request-id",
++    "request-id",
++];
++
++export function isAllowedInferenceRoute(method, pathname) {
++    if (method === "GET") return pathname === "/v1/models";
++    return method === "POST" && ROUTES.has(pathname) && pathname !== "/v1/models";
++}
++
++function safeEqual(left, right) {
++    if (typeof left !== "string" || typeof right !== "string" || left.length === 0) return false;
++    const a = Buffer.from(left);
++    const b = Buffer.from(right);
++    return a.length === b.length && timingSafeEqual(a, b);
++}
++
++function localToken(request) {
++    const authorization = request.headers.authorization;
++    if (typeof authorization === "string" && /^bearer\s+/i.test(authorization)) {
++        return authorization.replace(/^bearer\s+/i, "").trim();
++    }
++    return "";
++}
++
++function fail(response, status, message) {
++    if (response.headersSent) {
++        response.destroy();
++        return;
++    }
++    response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
++    response.end(JSON.stringify({ error: message }));
++}
++
++export function createAuthProxy({
++    clientToken,
++    accessClientId,
++    accessClientSecret,
++    requestUpstream = https.request,
++}) {
++    const active = new Set();
++
++    const handler = (request, response) => {
++        let parsed;
++        try {
++            parsed = new URL(request.url ?? "/", "http://127.0.0.1");
++        } catch {
++            fail(response, 400, "Invalid request path.");
++            return;
++        }
++        if (!isAllowedInferenceRoute(request.method ?? "", parsed.pathname)) {
++            fail(response, 404, "Unsupported inference route.");
++            return;
++        }
++        if (!clientToken || !safeEqual(localToken(request), clientToken)) {
++            fail(response, 401, "Local proxy authentication failed.");
++            return;
++        }
++        if (
++            !accessClientId ||
++            !accessClientSecret ||
++            /[\r\n]/.test(accessClientId) ||
++            /[\r\n]/.test(accessClientSecret)
++        ) {
++            fail(response, 503, "Cloudflare Access credentials are not configured.");
++            return;
++        }
++
++        const headers = {
++            accept: typeof request.headers.accept === "string" ? request.headers.accept : "*/*",
++            "CF-Access-Client-Id": accessClientId,
++            "CF-Access-Client-Secret": accessClientSecret,
++        };
++        if (typeof request.headers["content-type"] === "string") {
++            headers["content-type"] = request.headers["content-type"];
++        }
++        const contentLength = request.headers["content-length"];
++        if (typeof contentLength === "string" && /^\d+$/.test(contentLength)) {
++            headers["content-length"] = contentLength;
++        }
++        for (const name of ["anthropic-version", "anthropic-beta", "openai-beta"]) {
++            const value = request.headers[name];
++            if (typeof value === "string") headers[name] = value;
++        }
++
++        const upstreamRequest = requestUpstream(
++            {
++                protocol: "https:",
++                hostname: UPSTREAM_HOST,
++                port: 443,
++                method: request.method,
++                path: `${UPSTREAM_PREFIX}${parsed.pathname.slice(3)}${parsed.search}`,
++                headers,
++            },
++            (upstreamResponse) => {
++                const status = upstreamResponse.statusCode ?? 502;
++                if (status >= 300 && status < 400) {
++                    upstreamResponse.resume?.();
++                    fail(response, 502, "Upstream redirects are not supported.");
++                    return;
++                }
++                const responseHeaders = { "cache-control": "no-store, no-transform" };
++                for (const name of RESPONSE_HEADERS) {
++                    const value = upstreamResponse.headers?.[name];
++                    if (typeof value === "string") responseHeaders[name] = value;
++                }
++                response.writeHead(status, responseHeaders);
++                upstreamResponse.pipe(response);
++            },
++        );
++
++        active.add(upstreamRequest);
++        upstreamRequest.once("error", () => {
++            active.delete(upstreamRequest);
++            fail(response, 502, "Could not reach Strata-friend.");
++        });
++        response.once("finish", () => active.delete(upstreamRequest));
++        request.once("aborted", () => upstreamRequest.destroy());
++        response.once("close", () => {
++            active.delete(upstreamRequest);
++            if (!response.writableFinished) upstreamRequest.destroy();
++        });
++        request.pipe(upstreamRequest);
++    };
++
++    handler.close = () => {
++        for (const upstreamRequest of active) upstreamRequest.destroy();
++        active.clear();
++    };
++    return handler;
++}
+diff --git a/m3code-strata-bridge/src/lifecycle.js b/m3code-strata-bridge/src/lifecycle.js
+new file mode 100644
+index 00000000..1c3cd7bd
+--- /dev/null
++++ b/m3code-strata-bridge/src/lifecycle.js
+@@ -0,0 +1,7 @@
++export function stopServers(servers, closeActive = () => {}) {
++    closeActive();
++    for (const server of servers) {
++        server.close();
++        server.closeAllConnections?.();
++    }
++}
+diff --git a/m3code-strata-bridge/src/metrics.js b/m3code-strata-bridge/src/metrics.js
+new file mode 100644
+index 00000000..5ac0f238
+--- /dev/null
++++ b/m3code-strata-bridge/src/metrics.js
+@@ -0,0 +1,66 @@
++export function matchesStrataThread(context, config) {
++    return Boolean(
++        context &&
++        config &&
++        typeof context.threadId === "string" &&
++        typeof config.serverId === "string" &&
++        typeof config.modelId === "string" &&
++        context.modelId === config.modelId &&
++        typeof config.providerInstanceId === "string" &&
++        config.providerInstanceId.length > 0 &&
++        context.providerInstanceId === config.providerInstanceId,
++    );
++}
++
++export function selectThreadMetrics(context, result, config, speedMeter, now = Date.now()) {
++    if (!matchesStrataThread(context, config)) {
++        speedMeter.reset();
++        return null;
++    }
++
++    const active = Array.isArray(result?.active) ? result.active : [];
++    const selected = active.filter(
++        (item) => item.serverId === config.serverId && item.model === config.modelId,
++    );
++    if (selected.length === 1 && selected[0].firstAnswerAt === null) {
++        speedMeter.reset();
++        return { state: "waiting" };
++    }
++    if (selected.length === 1) {
++        const item = selected[0];
++        return {
++            state: "streaming",
++            requestId: item.requestId,
++            answerTokensApprox: item.answerTokensApprox,
++            reasoningTokensApprox: item.reasoningTokensApprox,
++            toolTokensApprox: item.toolTokensApprox,
++            tokensPerSecondApprox: speedMeter.push(item, now),
++            averageTokensPerSecondApprox: item.answerTokensPerSecondAvgApprox,
++            startedAt: item.firstAnswerAt,
++        };
++    }
++    if (selected.length > 1) {
++        speedMeter.reset();
++        return { state: "multiple", count: selected.length };
++    }
++    if (active.length > 0) {
++        speedMeter.reset();
++        return null;
++    }
++
++    speedMeter.reset();
++    const last = result?.last;
++    if (
++        result?.lastStatus !== "completed" ||
++        last?.serverId !== config.serverId ||
++        last?.model !== config.modelId
++    ) return null;
++    return {
++        state: "complete",
++        completedAt: last.completedAt,
++        completionTokens: last.completionTokens,
++        tokensPerSecond: last.decodeTokensPerSecond,
++        ttftMs: last.ttftMs,
++        queueWaitMs: last.queueWaitMs,
++    };
++}
+diff --git a/m3code-strata-bridge/src/server.js b/m3code-strata-bridge/src/server.js
+new file mode 100644
+index 00000000..1eb0a130
+--- /dev/null
++++ b/m3code-strata-bridge/src/server.js
+@@ -0,0 +1,88 @@
++import { createServer } from "node:http";
++import { readFile } from "node:fs/promises";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++import { createAuthProxy } from "./auth-proxy.js";
++import { stopServers } from "./lifecycle.js";
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
++const PLUGIN_PORT = Number(process.env.M3_PLUGIN_PORT ?? process.env.PORT);
++const PROXY_PORT = Number(process.env.STRATA_BRIDGE_PROXY_PORT ?? "43189");
++const MODEL_ID = "Unsloth-Qwen3.8-Flash-Next-UD-IQ4_XS-v3.1-basalt";
++const SERVER_ID = process.env.STRATA_BRIDGE_SERVER_ID ?? "strata-friend";
++const PROVIDER_INSTANCE_ID = process.env.STRATA_BRIDGE_PROVIDER_ID ?? "";
++
++const proxy = createAuthProxy({
++    clientToken: process.env.STRATA_BRIDGE_LOCAL_TOKEN ?? "",
++    accessClientId: process.env.CF_ACCESS_CLIENT_ID ?? "",
++    accessClientSecret: process.env.CF_ACCESS_CLIENT_SECRET ?? "",
++});
++
++function json(response, value) {
++    response.writeHead(200, {
++        "content-type": "application/json; charset=utf-8",
++        "cache-control": "no-store",
++    });
++    response.end(JSON.stringify(value));
++}
++
++const pluginServer = createServer(async (request, response) => {
++    const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
++    if (request.method === "GET" && pathname === "/health") {
++        json(response, { ok: true });
++        return;
++    }
++    if (request.method === "GET" && pathname === "/config") {
++        json(response, {
++            modelId: MODEL_ID,
++            serverId: SERVER_ID,
++            providerInstanceId: PROVIDER_INSTANCE_ID,
++            proxyConfigured: Boolean(
++                process.env.STRATA_BRIDGE_LOCAL_TOKEN &&
++                    process.env.CF_ACCESS_CLIENT_ID &&
++                    process.env.CF_ACCESS_CLIENT_SECRET,
++            ),
++        });
++        return;
++    }
++    const asset = pathname === "/" ? "index.html" : pathname.slice(1);
++    if (
++        request.method !== "GET" ||
++        !["index.html", "style.css", "src/app.js", "src/metrics.js", "src/speed-meter.js"].includes(asset)
++    ) {
++        response.writeHead(404, { "cache-control": "no-store" });
++        response.end();
++        return;
++    }
++    try {
++        const bytes = await readFile(path.join(ROOT, asset));
++        const type = asset.endsWith(".css")
++            ? "text/css; charset=utf-8"
++            : asset.endsWith(".js")
++              ? "text/javascript; charset=utf-8"
++              : "text/html; charset=utf-8";
++        response.writeHead(200, { "content-type": type, "cache-control": "no-store" });
++        response.end(bytes);
++    } catch {
++        response.writeHead(404, { "cache-control": "no-store" });
++        response.end();
++    }
++});
++
++const proxyServer = createServer(proxy);
++pluginServer.on("error", () => process.exitCode = 1);
++proxyServer.on("error", () => process.exitCode = 1);
++
++pluginServer.listen(PLUGIN_PORT, "127.0.0.1");
++proxyServer.listen(PROXY_PORT, "127.0.0.1");
++
++let stopping = false;
++function stop() {
++    if (stopping) return;
++    stopping = true;
++    stopServers([pluginServer, proxyServer], () => proxy.close());
++}
++
++process.once("SIGTERM", stop);
++process.once("SIGINT", stop);
+diff --git a/m3code-strata-bridge/src/speed-meter.js b/m3code-strata-bridge/src/speed-meter.js
+new file mode 100644
+index 00000000..fedefd54
+--- /dev/null
++++ b/m3code-strata-bridge/src/speed-meter.js
+@@ -0,0 +1,44 @@
++export class SpeedMeter {
++    #requestId = null;
++    #lastTokens = 0;
++    #samples = [];
++
++    push(progress, now = Date.now()) {
++        if (!progress || typeof progress.requestId !== "string") {
++            this.reset();
++            return null;
++        }
++        if (progress.requestId !== this.#requestId) {
++            this.#requestId = progress.requestId;
++            this.#lastTokens = 0;
++            this.#samples = [];
++        }
++
++        const total = Number(progress.answerTokensApprox);
++        if (!Number.isFinite(total) || total < this.#lastTokens) {
++            this.#lastTokens = Number.isFinite(total) && total >= 0 ? total : 0;
++            this.#samples = [];
++            return 0;
++        }
++        const delta = total - this.#lastTokens;
++        this.#lastTokens = total;
++        if (delta > 0) this.#samples.push({ at: now, tokens: delta });
++
++        const cutoff = now - 3_000;
++        while (this.#samples.length > 0 && this.#samples[0].at < cutoff) {
++            this.#samples.shift();
++        }
++        if (this.#samples.length === 0) return 0;
++
++        const sampleTokens = this.#samples.reduce((sum, sample) => sum + sample.tokens, 0);
++        const firstAt = this.#samples[0].at;
++        const windowMs = Math.min(3_000, Math.max(500, now - firstAt));
++        return sampleTokens / (windowMs / 1_000);
++    }
++
++    reset() {
++        this.#requestId = null;
++        this.#lastTokens = 0;
++        this.#samples = [];
++    }
++}
+diff --git a/m3code-strata-bridge/style.css b/m3code-strata-bridge/style.css
+new file mode 100644
+index 00000000..aff81d5a
+--- /dev/null
++++ b/m3code-strata-bridge/style.css
+@@ -0,0 +1,122 @@
++:root {
++    color-scheme: light dark;
++    font: 12px/1.2 system-ui, sans-serif;
++}
++
++body {
++    box-sizing: border-box;
++    margin: 0;
++    color: var(--foreground, #242424);
++    background: var(--background, transparent);
++}
++
++body[data-theme="dark"] {
++    --foreground: #f4f4f5;
++    --background: #18181b;
++    --border: #3f3f46;
++    --muted: #a1a1aa;
++}
++
++body[data-theme="light"] {
++    --foreground: #27272a;
++    --background: #fafafa;
++    --border: #e4e4e7;
++    --muted: #71717a;
++}
++
++#toolbar {
++    display: flex;
++    box-sizing: border-box;
++    height: 32px;
++    align-items: center;
++    justify-content: space-between;
++    gap: 4px;
++    padding: 0 5px 0 8px;
++    border: 1px solid var(--border);
++    border-radius: 6px;
++    background: var(--background);
++    color: var(--foreground);
++}
++
++#speed {
++    overflow: hidden;
++    white-space: nowrap;
++    text-overflow: ellipsis;
++    font-variant-numeric: tabular-nums;
++}
++
++#thread-info {
++    margin: 8px 2px;
++    color: var(--muted);
++    overflow-wrap: anywhere;
++}
++
++button {
++    border: 0;
++    border-radius: 4px;
++    padding: 3px 5px;
++    background: transparent;
++    color: inherit;
++    cursor: pointer;
++}
++
++button:hover {
++    background: color-mix(in srgb, currentColor 12%, transparent);
++}
++
++#settings {
++    position: absolute;
++    z-index: 2;
++    top: 36px;
++    right: 0;
++    display: grid;
++    width: 280px;
++    gap: 8px;
++    padding: 12px;
++    border: 1px solid var(--border);
++    border-radius: 8px;
++    background: var(--background);
++    color: var(--foreground);
++    box-shadow: 0 8px 24px #0003;
++}
++
++#settings[hidden] {
++    display: none;
++}
++
++body[data-slot="right-panel"] #toolbar {
++    height: 42px;
++    font-size: 14px;
++}
++
++body[data-slot="right-panel"] #settings {
++    position: static;
++    width: auto;
++    margin-top: 12px;
++    box-shadow: none;
++}
++
++body[data-slot="thread-toolbar"] #thread-info {
++    display: none;
++}
++
++label {
++    display: grid;
++    gap: 4px;
++    color: var(--muted);
++}
++
++input {
++    min-width: 0;
++    padding: 6px 8px;
++    border: 1px solid var(--border);
++    border-radius: 5px;
++    background: transparent;
++    color: var(--foreground);
++}
++
++.actions {
++    display: flex;
++    align-items: center;
++    justify-content: space-between;
++}
+diff --git a/m3code-strata-bridge/tests/auth-proxy.test.js b/m3code-strata-bridge/tests/auth-proxy.test.js
+new file mode 100644
+index 00000000..37765e45
+--- /dev/null
++++ b/m3code-strata-bridge/tests/auth-proxy.test.js
+@@ -0,0 +1,146 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { createServer } from "node:http";
++import { PassThrough } from "node:stream";
++
++import { createAuthProxy, isAllowedInferenceRoute } from "../src/auth-proxy.js";
++
++const secrets = {
++    clientToken: "local-test-token",
++    accessClientId: "cf-client-id-test",
++    accessClientSecret: "cf-client-secret-test",
++};
++
++async function startProxy(t, requestUpstream, config = secrets) {
++    const server = createServer(createAuthProxy({ ...config, requestUpstream }));
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    t.after(() => new Promise((resolve) => server.close(resolve)));
++    return `http://127.0.0.1:${server.address().port}`;
++}
++
++function stubRequest({ status = 200, headers = {}, body = "ok", captured, onRequest } = {}) {
++    return (options, callback) => {
++        if (captured) captured.value = options;
++        const request = new PassThrough();
++        request.once("finish", () => {
++            onRequest?.(request);
++            const response = new PassThrough();
++            response.statusCode = status;
++            response.headers = headers;
++            callback(response);
++            if (body !== null) response.write(body);
++            response.end();
++        });
++        return request;
++    };
++}
++
++test("restricts destination paths and methods to the Strata API surface", () => {
++    assert.equal(isAllowedInferenceRoute("POST", "/v1/responses"), true);
++    assert.equal(isAllowedInferenceRoute("GET", "/v1/models"), true);
++    assert.equal(isAllowedInferenceRoute("POST", "/v1/anything"), false);
++    assert.equal(isAllowedInferenceRoute("GET", "/v1/responses"), false);
++});
++
++test("adds Cloudflare headers and never forwards local bearer credentials", async (t) => {
++    const captured = {};
++    const origin = await startProxy(t, stubRequest({ captured }));
++    const response = await fetch(`${origin}/v1/responses`, {
++        method: "POST",
++        headers: {
++            authorization: `Bearer ${secrets.clientToken}`,
++            "content-type": "application/json",
++        },
++        body: "{}",
++    });
++    assert.equal(response.status, 200);
++    const body = await response.text();
++    assert.equal(body, "ok");
++    assert.equal(captured.value.hostname, "strata.xn--b1agmpo1e.com");
++    assert.equal(captured.value.path, "/v1/responses");
++    assert.equal(captured.value.headers["CF-Access-Client-Id"], secrets.accessClientId);
++    assert.equal(captured.value.headers["CF-Access-Client-Secret"], secrets.accessClientSecret);
++    assert.equal(captured.value.headers.authorization, undefined);
++    assert.equal(captured.value.headers["x-api-key"], undefined);
++    assert.equal(body.includes(secrets.accessClientSecret), false);
++});
++
++test("rejects local clients without the proxy token and does not expose secrets", async (t) => {
++    const origin = await startProxy(t, stubRequest());
++    const response = await fetch(`${origin}/v1/responses`, { method: "POST", body: "{}" });
++    const text = await response.text();
++    assert.equal(response.status, 401);
++    assert.equal(text.includes(secrets.clientToken), false);
++    assert.equal(text.includes(secrets.accessClientSecret), false);
++});
++
++test("propagates upstream HTTP errors and refuses redirects", async (t) => {
++    const errorOrigin = await startProxy(t, stubRequest({ status: 429, body: "busy" }));
++    const errorResponse = await fetch(`${errorOrigin}/v1/responses`, {
++        method: "POST",
++        headers: { authorization: `Bearer ${secrets.clientToken}` },
++        body: "{}",
++    });
++    assert.equal(errorResponse.status, 429);
++    assert.equal(await errorResponse.text(), "busy");
++
++    const redirectOrigin = await startProxy(t, stubRequest({
++        status: 302,
++        headers: { location: "https://elsewhere.invalid/" },
++        body: null,
++    }));
++    const redirectResponse = await fetch(`${redirectOrigin}/v1/responses`, {
++        method: "POST",
++        headers: { authorization: `Bearer ${secrets.clientToken}` },
++        body: "{}",
++    });
++    assert.equal(redirectResponse.status, 502);
++    assert.equal(redirectResponse.headers.get("location"), null);
++});
++
++test("streams SSE before upstream completion and cancels upstream on client disconnect", async (t) => {
++    let upstreamResponse;
++    let upstreamDestroyed = false;
++    const requestUpstream = (_options, callback) => {
++        const request = new PassThrough();
++        const originalDestroy = request.destroy.bind(request);
++        request.destroy = (...args) => {
++            upstreamDestroyed = true;
++            return originalDestroy(...args);
++        };
++        request.once("finish", () => {
++            upstreamResponse = new PassThrough();
++            upstreamResponse.statusCode = 200;
++            upstreamResponse.headers = { "content-type": "text/event-stream" };
++            callback(upstreamResponse);
++            setTimeout(() => upstreamResponse.write("data: {\"type\":\"response.output_text.delta\"}\n\n"), 15);
++        });
++        return request;
++    };
++    const origin = await startProxy(t, requestUpstream);
++    const response = await fetch(`${origin}/v1/responses`, {
++        method: "POST",
++        headers: { authorization: `Bearer ${secrets.clientToken}` },
++        body: "{}",
++    });
++    assert.equal(response.headers.get("content-type"), "text/event-stream");
++    const reader = response.body.getReader();
++    const first = await reader.read();
++    assert.match(new TextDecoder().decode(first.value), /response\.output_text\.delta/);
++    assert.equal(upstreamResponse.readableEnded, false);
++    await reader.cancel();
++    await new Promise((resolve) => setTimeout(resolve, 30));
++    assert.equal(upstreamDestroyed, true);
++});
++
++test("requires all credentials without returning their values", async (t) => {
++    const origin = await startProxy(t, stubRequest(), { ...secrets, accessClientSecret: "" });
++    const response = await fetch(`${origin}/v1/responses`, {
++        method: "POST",
++        headers: { authorization: `Bearer ${secrets.clientToken}` },
++        body: "{}",
++    });
++    const text = await response.text();
++    assert.equal(response.status, 503);
++    assert.equal(text.includes(secrets.clientToken), false);
++});
+diff --git a/m3code-strata-bridge/tests/manifest.test.js b/m3code-strata-bridge/tests/manifest.test.js
+new file mode 100644
+index 00000000..5262979a
+--- /dev/null
++++ b/m3code-strata-bridge/tests/manifest.test.js
+@@ -0,0 +1,24 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { readFile } from "node:fs/promises";
++import { createServer } from "node:http";
++
++import { stopServers } from "../src/lifecycle.js";
++
++test("plugin.json is valid and declares a toolbar sidecar", async () => {
++    const manifest = JSON.parse(await readFile(new URL("../plugin.json", import.meta.url), "utf8"));
++    assert.equal(manifest.id, "m3code-strata-bridge");
++    assert.equal(manifest.runtime.type, "sidecar");
++    assert.equal(manifest.runtime.command, "node");
++    assert.ok(manifest.slots.includes("thread-toolbar"));
++    assert.ok(manifest.slots.includes("right-panel"));
++});
++
++test("disabling the plugin closes both listeners and aborts active upstream work", async () => {
++    const servers = [createServer(), createServer()];
++    await Promise.all(servers.map((server) => new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))));
++    let aborted = false;
++    stopServers(servers, () => { aborted = true; });
++    assert.equal(aborted, true);
++    assert.deepEqual(servers.map((server) => server.listening), [false, false]);
++});
+diff --git a/m3code-strata-bridge/tests/speed-meter.test.js b/m3code-strata-bridge/tests/speed-meter.test.js
+new file mode 100644
+index 00000000..7ae89cc9
+--- /dev/null
++++ b/m3code-strata-bridge/tests/speed-meter.test.js
+@@ -0,0 +1,44 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import { matchesStrataThread, selectThreadMetrics } from "../src/metrics.js";
++import { SpeedMeter } from "../src/speed-meter.js";
++
++const config = {
++    serverId: "strata-friend",
++    modelId: "qwen-flash",
++    providerInstanceId: "codex-strata",
++};
++const context = { threadId: "thread-a", modelId: "qwen-flash", providerInstanceId: "codex-strata" };
++
++test("moving rate uses token-count deltas and a three-second window", () => {
++    const meter = new SpeedMeter();
++    assert.equal(meter.push({ requestId: "one", answerTokensApprox: 0 }, 0), 0);
++    assert.equal(meter.push({ requestId: "one", answerTokensApprox: 4 }, 1_000), 8);
++    assert.equal(meter.push({ requestId: "one", answerTokensApprox: 8 }, 2_000), 8);
++    assert.equal(meter.push({ requestId: "two", answerTokensApprox: 1 }, 2_500), 2);
++});
++
++test("provider, model, and server identity hide normal Codex and foreign models", () => {
++    assert.equal(matchesStrataThread(context, config), true);
++    assert.equal(matchesStrataThread({ ...context, providerInstanceId: "codex" }, config), false);
++    assert.equal(matchesStrataThread({ ...context, modelId: "gpt-6.3-astra" }, config), false);
++    assert.equal(matchesStrataThread(context, { ...config, providerInstanceId: "" }), false);
++});
++
++test("completed display uses only the configured inference server and model", () => {
++    const meter = new SpeedMeter();
++    const result = {
++        active: [],
++        lastStatus: "completed",
++        last: {
++            serverId: "strata-friend",
++            model: "qwen-flash",
++            completedAt: "2026-12-18T00:00:00Z",
++            completionTokens: 120,
++            decodeTokensPerSecond: 80,
++        },
++    };
++    assert.equal(selectThreadMetrics(context, result, config, meter).tokensPerSecond, 80);
++    assert.equal(selectThreadMetrics(context, { ...result, last: { ...result.last, serverId: "other" } }, config, meter), null);
++});
 diff --git a/packages/client-runtime/src/state/server.ts b/packages/client-runtime/src/state/server.ts
-index a793d731..1e646ba5 100644
+index a793d731..537db4aa 100644
 --- a/packages/client-runtime/src/state/server.ts
 +++ b/packages/client-runtime/src/state/server.ts
-@@ -1930,6 +1930,12 @@ export function createServerEnvironmentAtoms<R, E>(
+@@ -1930,6 +1930,14 @@ export function createServerEnvironmentAtoms<R, E>(
          key: ({ environmentId, input }) => JSON.stringify([environmentId, input.threadId]),
        },
      }),
-+    getThreadInferenceProgress: createEnvironmentRpcQueryAtomFamily(runtime, {
++    getThreadInferenceProgress: createEnvironmentRpcCommand(runtime, {
 +      label: "environment-data:server:thread-inference-progress",
 +      tag: WS_METHODS.serverGetThreadInferenceRequest,
-+      refreshIntervalMs: 500,
-+      isFinal: (result) => result.active.length === 0 && result.activityRunId === null,
++      concurrency: {
++        mode: "singleFlight",
++        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.threadId]),
++      },
 +    }),
      updateProvider: createEnvironmentRpcCommand(runtime, {
        label: "environment-data:server:update-provider",
@@ -681,167 +3614,3 @@ index b84d2dc4..5be98d0e 100644
    error: Schema.Union([EnvironmentAuthorizationError]),
  });
  
-diff --git a/apps/server/src/inference/InferenceProgress.ts b/apps/server/src/inference/InferenceProgress.ts
-new file mode 100644
-index 00000000..ce0ecf06
---- /dev/null
-+++ b/apps/server/src/inference/InferenceProgress.ts
-@@ -0,0 +1,103 @@
-+import type { InferenceServerId, InferenceRequestPurpose, RunId, ThreadId } from "@t3tools/contracts";
-+
-+export type InferenceDeltaChannel = "answer" | "reasoning" | "tool";
-+const WIDE_CHARACTER = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u;
-+
-+export interface InferenceProgressSnapshot {
-+  requestId: string;
-+  serverId: InferenceServerId;
-+  model: string;
-+  purpose: InferenceRequestPurpose;
-+  runId: RunId | null;
-+  startedAt: number;
-+  firstContentAt: number | null;
-+  firstAnswerAt: number | null;
-+  answerTokensApprox: number;
-+  reasoningTokensApprox: number;
-+  toolTokensApprox: number;
-+  answerTokensPerSecond3sApprox: number;
-+  answerTokensPerSecondAvgApprox: number;
-+}
-+
-+interface ActiveProgress extends InferenceProgressSnapshot {
-+  threadId: ThreadId;
-+  answerSamples: Array<{ readonly at: number; readonly tokens: number }>;
-+}
-+
-+export interface InferenceProgressStart {
-+  readonly requestId: string;
-+  readonly threadId: ThreadId;
-+  readonly serverId: InferenceServerId;
-+  readonly model: string;
-+  readonly purpose: InferenceRequestPurpose;
-+  readonly runId: RunId | null;
-+  readonly startedAt: number;
-+}
-+
-+export function estimateTokenCount(text: string): number {
-+  let wideCharacters = 0;
-+  let otherCharacters = 0;
-+  for (const character of text) {
-+    if (WIDE_CHARACTER.test(character)) {
-+      wideCharacters += 1;
-+    } else {
-+      otherCharacters += 1;
-+    }
-+  }
-+  return wideCharacters + otherCharacters / 4;
-+}
-+
-+export class InferenceProgressTracker {
-+  private readonly active = new Map<string, ActiveProgress>();
-+
-+  start(input: InferenceProgressStart): void {
-+    this.active.set(input.requestId, {
-+      ...input,
-+      firstContentAt: null,
-+      firstAnswerAt: null,
-+      answerTokensApprox: 0,
-+      reasoningTokensApprox: 0,
-+      toolTokensApprox: 0,
-+      answerTokensPerSecond3sApprox: 0,
-+      answerTokensPerSecondAvgApprox: 0,
-+      answerSamples: [],
-+    });
-+  }
-+
-+  delta(requestId: string, channel: InferenceDeltaChannel, text: string, at: number): void {
-+    const progress = this.active.get(requestId);
-+    if (!progress || text.length === 0) return;
-+    const tokens = estimateTokenCount(text);
-+    progress.firstContentAt ??= at;
-+    if (channel === "answer") {
-+      progress.firstAnswerAt ??= at;
-+      progress.answerTokensApprox += tokens;
-+      progress.answerSamples.push({ at, tokens });
-+      while (progress.answerSamples.length > 256) progress.answerSamples.shift();
-+      const cutoff = at - 3_000;
-+      while (progress.answerSamples.length > 0 && progress.answerSamples[0]!.at < cutoff) {
-+        progress.answerSamples.shift();
-+      }
-+      const first = progress.answerSamples[0];
-+      const elapsed = first === undefined ? 500 : Math.min(3_000, Math.max(500, at - first.at));
-+      const sampleTokens = progress.answerSamples.reduce((sum, item) => sum + item.tokens, 0);
-+      progress.answerTokensPerSecond3sApprox = sampleTokens / (elapsed / 1_000);
-+      progress.answerTokensPerSecondAvgApprox =
-+        progress.answerTokensApprox / (Math.max(500, at - progress.firstAnswerAt) / 1_000);
-+    } else if (channel === "reasoning") {
-+      progress.reasoningTokensApprox += tokens;
-+    } else {
-+      progress.toolTokensApprox += tokens;
-+    }
-+  }
-+
-+  finish(requestId: string): void {
-+    this.active.delete(requestId);
-+  }
-+
-+  forThread(threadId: ThreadId): ReadonlyArray<InferenceProgressSnapshot> {
-+    return [...this.active.values()]
-+      .filter((item) => item.threadId === threadId)
-+      .map(({ threadId: _threadId, answerSamples: _answerSamples, ...snapshot }) => snapshot);
-+  }
-+}
-
-diff --git a/apps/server/src/inference/InferenceProgress.test.ts b/apps/server/src/inference/InferenceProgress.test.ts
-new file mode 100644
-index 00000000..700a0d26
---- /dev/null
-+++ b/apps/server/src/inference/InferenceProgress.test.ts
-@@ -0,0 +1,48 @@
-+import { InferenceServerId, RunId, ThreadId } from "@t3tools/contracts";
-+import { describe, expect, it } from "@effect/vitest";
-+
-+import { InferenceProgressTracker, estimateTokenCount } from "./InferenceProgress.ts";
-+
-+const makeProgress = (requestId: string, threadId: string) => ({
-+  requestId,
-+  threadId: ThreadId.make(threadId),
-+  serverId: InferenceServerId.make("strata-friend"),
-+  model: "qwen-flash",
-+  purpose: "interactive" as const,
-+  runId: RunId.make(`run-${requestId}`),
-+  startedAt: 1_000,
-+});
-+
-+describe("InferenceProgressTracker", () => {
-+  it("keeps answer, reasoning, and tool estimates separate and excludes stale deltas", () => {
-+    const tracker = new InferenceProgressTracker();
-+    tracker.start(makeProgress("one", "thread-a"));
-+    tracker.delta("one", "answer", "abcd", 1_500);
-+    tracker.delta("one", "reasoning", "think", 1_700);
-+    tracker.delta("one", "tool", "{\"cmd\":1}", 1_800);
-+    tracker.delta("one", "answer", "efgh", 4_600);
-+
-+    const [progress] = tracker.forThread(ThreadId.make("thread-a"));
-+    expect(progress?.answerTokensApprox).toBe(2);
-+    expect(progress?.reasoningTokensApprox).toBe(1.25);
-+    expect(progress?.toolTokensApprox).toBe(2.25);
-+    expect(progress?.answerTokensPerSecond3sApprox).toBe(2);
-+    expect(progress?.firstContentAt).toBe(1_500);
-+  });
-+
-+  it("isolates threads and clears cancelled requests", () => {
-+    const tracker = new InferenceProgressTracker();
-+    tracker.start(makeProgress("one", "thread-a"));
-+    tracker.start(makeProgress("two", "thread-b"));
-+    tracker.delta("one", "answer", "abcd", 1_500);
-+    tracker.finish("one");
-+
-+    expect(tracker.forThread(ThreadId.make("thread-a"))).toEqual([]);
-+    expect(tracker.forThread(ThreadId.make("thread-b"))).toHaveLength(1);
-+  });
-+
-+  it("labels token estimates from text shape rather than SSE event count", () => {
-+    expect(estimateTokenCount("abcd")).toBe(1);
-+    expect(estimateTokenCount("猫")).toBe(1);
-+  });
-+});
