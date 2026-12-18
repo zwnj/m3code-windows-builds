@@ -20,6 +20,7 @@ jobs:
             repository: ${{ steps.check.outputs.repository }}
             tag: ${{ steps.check.outputs.tag }}
             needed: ${{ steps.check.outputs.needed }}
+            version: ${{ steps.check.outputs.version }}
         steps:
             - uses: actions/checkout@v6
               with:
@@ -39,14 +40,32 @@ jobs:
                   git check-ref-format "refs/heads/$branch"
                   sha=$(git ls-remote "https://github.com/$repo.git" "refs/heads/$branch" | cut -f1)
                   [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+                  version=$(curl --fail --silent --show-error --retry 3 "https://raw.githubusercontent.com/$repo/$sha/apps/desktop/package.json" | jq -er .version)
+                  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
                   tag="m3-${sha}-${GITHUB_SHA:0:12}"
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+                  releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add')
+                  published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+                  {
+                      echo '## Upstream sync status'
+                      echo "- Desktop version: $version"
+                      echo "- Upstream commit: $sha"
+                      echo "- Latest published tag: ${published:-none}"
+                      if [[ "$published" == "m3-$sha-"* ]]; then
+                          echo '- Source status: up to date'
+                      else
+                          echo '- Source status: different or not published'
+                      fi
+                  } >> "$GITHUB_STEP_SUMMARY"
                   echo "sha=$sha" >> "$GITHUB_OUTPUT"
                   echo "repository=$repo" >> "$GITHUB_OUTPUT"
                   echo "tag=$tag" >> "$GITHUB_OUTPUT"
-                  if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                  if jq -e --arg tag "$tag" 'any(.[]; .tag_name == $tag and (.draft | not) and (.prerelease | not))' <<< "$releases" >/dev/null; then
                       echo 'needed=false' >> "$GITHUB_OUTPUT"
+                      echo '- Build: skipped (exact source and builder already published)' >> "$GITHUB_STEP_SUMMARY"
                   else
                       echo 'needed=true' >> "$GITHUB_OUTPUT"
+                      echo '- Build: required (new source or builder)' >> "$GITHUB_STEP_SUMMARY"
                   fi
 
     build:
@@ -116,8 +135,10 @@ jobs:
                   CI: 'true'
                   CSC_IDENTITY_AUTO_DISCOVERY: 'false'
                   T3CODE_DISABLE_AUTO_UPDATE: '1'
+                  UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
               run: |
-                  $version = "1.0.$env:GITHUB_RUN_NUMBER"
+                  $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+                  if ($version -cne $env:UPSTREAM_VERSION) { throw 'Upstream version mismatch' }
                   vp run dist:desktop:win:x64 --build-version $version --output-dir "$env:GITHUB_WORKSPACE\output"
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             - name: Collect installer and provenance
@@ -125,6 +146,7 @@ jobs:
               env:
                   UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
                   UPSTREAM_REPO: ${{ needs.check.outputs.repository }}
+                  UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
               run: |
                   $files = @(Get-ChildItem output -File -Filter *.exe)
                   if ($files.Count -ne 1) { throw 'Expected exactly one NSIS executable' }
@@ -134,6 +156,7 @@ jobs:
                   $manifest = [ordered]@{
                       schema = 1
                       version = "1.0.$env:GITHUB_RUN_NUMBER"
+                      upstreamVersion = $env:UPSTREAM_VERSION
                       sequence = [long]$env:GITHUB_RUN_NUMBER
                       upstream = $env:UPSTREAM_REPO
                       commit = $env:UPSTREAM_SHA
@@ -168,15 +191,16 @@ jobs:
                   TAG: ${{ needs.check.outputs.tag }}
                   UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
                   UPSTREAM_REPO: ${{ needs.check.outputs.repository }}
+                  UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
               shell: bash
               run: |
                   set -euo pipefail
                   cd artifacts
                   sha256sum -c SHA256SUMS.txt
-                  jq -e --arg sha "$UPSTREAM_SHA" --arg repo "$UPSTREAM_REPO" --arg builder "$GITHUB_SHA" \
-                      '.commit == $sha and .upstream == $repo and .builderCommit == $builder and .asset == "M3-Code-Setup.exe"' build-info.json
+                  jq -e --arg sha "$UPSTREAM_SHA" --arg repo "$UPSTREAM_REPO" --arg builder "$GITHUB_SHA" --arg version "$UPSTREAM_VERSION" \
+                      '.commit == $sha and .upstream == $repo and .builderCommit == $builder and .upstreamVersion == $version and .asset == "M3-Code-Setup.exe"' build-info.json
                   test "$(jq -r .sha256 build-info.json)" = "$(sha256sum M3-Code-Setup.exe | cut -d' ' -f1)"
                   gh release create "$TAG" M3-Code-Setup.exe build-info.json SHA256SUMS.txt UPSTREAM-LICENSE.txt \
                       --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-                      --title "M3 Code Windows 1.0.$GITHUB_RUN_NUMBER" \
-                      --notes "Unofficial unsigned build. Source: https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA. Builder: $GITHUB_SHA. Review before installing."
+                      --title "M3 Code Windows $UPSTREAM_VERSION (${UPSTREAM_SHA:0:8})" \
+                      --notes "Unofficial unsigned build. Desktop version: $UPSTREAM_VERSION. Distribution sequence: $GITHUB_RUN_NUMBER. Source: https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA. Builder: $GITHUB_SHA. Review before installing."
