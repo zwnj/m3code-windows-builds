@@ -685,10 +685,10 @@ index faf953e1..a94d5e11 100644
            inferenceServers
              .refresh(input.id)
 diff --git a/apps/web/src/components/M3PluginSlotHost.tsx b/apps/web/src/components/M3PluginSlotHost.tsx
-index be404b4b..385c2ccb 100644
+index be404b4b..ddd22353 100644
 --- a/apps/web/src/components/M3PluginSlotHost.tsx
 +++ b/apps/web/src/components/M3PluginSlotHost.tsx
-@@ -1,8 +1,18 @@
+@@ -1,8 +1,19 @@
  import { T, Var, useGT } from "gt-react";
 +import type { InferenceThreadProgressResult, ScopedThreadRef } from "@t3tools/contracts";
 +import * as Option from "effect/Option";
@@ -699,6 +699,7 @@ index be404b4b..385c2ccb 100644
 +import { fetchPrimaryEnvironmentApi } from "../environments/primary/apiFetch";
 +import { resolvePrimaryEnvironmentHttpUrl } from "../environments/primary/target";
 +import { useAtomCommand } from "../state/use-atom-command";
++import { setStrataBridgeAvailability } from "./sidebar/strataBridgeAvailability";
 +
  const M3_PLUGIN_BRIDGE_VERSION = 1 as const;
  const API_BASE = "/api/m3-plugins";
@@ -707,7 +708,7 @@ index be404b4b..385c2ccb 100644
  
  type M3PluginSlot = "sidebar-tab" | "right-panel" | "thread-toolbar" | "modal";
  
-@@ -41,7 +51,9 @@ interface BridgeCommandMessage {
+@@ -41,7 +52,9 @@ interface BridgeCommandMessage {
      | "prompt:inject"
      | "file:open"
      | "toast:show"
@@ -718,7 +719,7 @@ index be404b4b..385c2ccb 100644
    readonly payload?: Record<string, unknown>;
  }
  
-@@ -52,6 +64,8 @@ const VALID_COMMANDS = new Set([
+@@ -52,6 +65,8 @@ const VALID_COMMANDS = new Set([
    "file:open",
    "toast:show",
    "plugins:list",
@@ -727,7 +728,7 @@ index be404b4b..385c2ccb 100644
  ]);
  
  function isBridgeCommand(value: unknown): value is BridgeCommandMessage {
-@@ -77,13 +91,62 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
+@@ -77,35 +92,126 @@ function buildBridgeEvent(eventName: string, payload: Record<string, unknown>) {
    };
  }
  
@@ -791,7 +792,11 @@ index be404b4b..385c2ccb 100644
    const [plugins, setPlugins] = useState<ReadonlyArray<M3PluginRecord>>([]);
    const [pluginsDir, setPluginsDir] = useState<string>("~/.m3/plugins");
    const [managerOpen, setManagerOpen] = useState(false);
-@@ -94,18 +157,47 @@ export function M3PluginSlotHost() {
+   const [activeRightPluginId, setActiveRightPluginId] = useState<string | null>(null);
+   const [activeTabPluginId, setActiveTabPluginId] = useState<string | null>(null);
+   const [activeModalPluginId, setActiveModalPluginId] = useState<string | null>(null);
++  const [speedPanelOpen, setSpeedPanelOpen] = useState(false);
+   const [installSource, setInstallSource] = useState("");
    const [installLink, setInstallLink] = useState(false);
    const [busy, setBusy] = useState(false);
    const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -799,6 +804,15 @@ index be404b4b..385c2ccb 100644
 +  const strataPluginEnabled = plugins.some(
 +    (plugin) => plugin.manifest.id === STRATA_BRIDGE_PLUGIN_ID && plugin.enabled,
 +  );
++
++  useEffect(() => {
++    const togglePanel = (event: Event) => {
++      const detail = (event as CustomEvent<{ open?: boolean }>).detail;
++      setSpeedPanelOpen(detail?.open === true);
++    };
++    window.addEventListener("m3-plugin:strata-bridge:speed-panel", togglePanel);
++    return () => window.removeEventListener("m3-plugin:strata-bridge:speed-panel", togglePanel);
++  }, []);
 +  const iframeRefs = useRef<Map<string, { readonly pluginId: string; readonly frame: HTMLIFrameElement }>>(
 +    new Map(),
 +  );
@@ -834,6 +848,9 @@ index be404b4b..385c2ccb 100644
 +      }
        const data = (await response.json()) as PluginListResponse;
        setPlugins(data.plugins ?? []);
++      setStrataBridgeAvailability(
++        data.plugins?.some((plugin) => plugin.manifest.id === STRATA_BRIDGE_PLUGIN_ID && plugin.enabled) ?? false,
++      );
        if (data.pluginsDir) setPluginsDir(data.pluginsDir);
 +      setListError(null);
 +      return true;
@@ -844,7 +861,7 @@ index be404b4b..385c2ccb 100644
      }
    };
  
-@@ -114,14 +206,19 @@ export function M3PluginSlotHost() {
+@@ -114,14 +220,22 @@ export function M3PluginSlotHost() {
      let cancelled = false;
      void (async () => {
        try {
@@ -859,6 +876,9 @@ index be404b4b..385c2ccb 100644
          const data = (await response.json()) as PluginListResponse;
          if (cancelled) return;
          setPlugins(data.plugins ?? []);
++        setStrataBridgeAvailability(
++          data.plugins?.some((plugin) => plugin.manifest.id === STRATA_BRIDGE_PLUGIN_ID && plugin.enabled) ?? false,
++        );
          if (data.pluginsDir) setPluginsDir(data.pluginsDir);
 -      } catch {
 -        // Server may still be booting.
@@ -868,7 +888,7 @@ index be404b4b..385c2ccb 100644
        }
      })();
      return () => {
-@@ -129,27 +226,101 @@ export function M3PluginSlotHost() {
+@@ -129,27 +243,101 @@ export function M3PluginSlotHost() {
      };
    }, []);
  
@@ -983,7 +1003,7 @@ index be404b4b..385c2ccb 100644
        const reply = (
          outcome:
            | { readonly ok: true; readonly result?: unknown }
-@@ -168,12 +339,39 @@ export function M3PluginSlotHost() {
+@@ -168,12 +356,39 @@ export function M3PluginSlotHost() {
        };
  
        switch (msg.command) {
@@ -1023,7 +1043,7 @@ index be404b4b..385c2ccb 100644
              },
            });
            break;
-@@ -204,7 +402,17 @@ export function M3PluginSlotHost() {
+@@ -204,7 +419,17 @@ export function M3PluginSlotHost() {
  
      window.addEventListener("message", handleMessage);
      return () => window.removeEventListener("message", handleMessage);
@@ -1042,7 +1062,7 @@ index be404b4b..385c2ccb 100644
  
    const activePlugins = plugins.filter((p) => p.enabled && p.entryUrl !== null);
    const pluginsForSlot = (slot: M3PluginSlot) =>
-@@ -219,9 +427,10 @@ export function M3PluginSlotHost() {
+@@ -219,9 +444,10 @@ export function M3PluginSlotHost() {
    const activeTabPlugin = sidebarTabPlugins.find((p) => p.manifest.id === activeTabPluginId);
    const activeModalPlugin = modalPlugins.find((p) => p.manifest.id === activeModalPluginId);
  
@@ -1056,7 +1076,7 @@ index be404b4b..385c2ccb 100644
    };
  
    const handleInstall = async () => {
-@@ -229,21 +438,21 @@ export function M3PluginSlotHost() {
+@@ -229,21 +455,21 @@ export function M3PluginSlotHost() {
      if (!source) return;
      setBusy(true);
      try {
@@ -1084,7 +1104,7 @@ index be404b4b..385c2ccb 100644
      }
      setBusy(false);
    };
-@@ -251,47 +460,65 @@ export function M3PluginSlotHost() {
+@@ -251,47 +477,65 @@ export function M3PluginSlotHost() {
    const handleToggle = async (pluginId: string, enabled: boolean) => {
      setBusy(true);
      try {
@@ -1165,7 +1185,33 @@ index be404b4b..385c2ccb 100644
    };
  
    return (
-@@ -333,9 +560,9 @@ export function M3PluginSlotHost() {
+@@ -318,32 +562,32 @@ export function M3PluginSlotHost() {
+         </div>
+       ) : null}
+ 
+-      {toolbarPlugins.length > 0 ? (
++      {speedPanelOpen && strataPluginEnabled && toolbarPlugins.length > 0 ? (
+         <div
++          aria-label={gt("Speed")}
+           style={{
+             position: "fixed",
+-            top: 8,
+-            right: 140,
+-            zIndex: 45,
++            bottom: 54,
++            left: 12,
++            zIndex: 55,
+             display: "flex",
+-            gap: 6,
+             alignItems: "center",
++            width: "min(280px, calc(var(--sidebar-width, 320px) - 24px))",
++            padding: 6,
++            border: "1px solid var(--sidebar-border, var(--border, #27272a))",
++            borderRadius: 10,
++            background: "var(--sidebar, var(--popover, #18181b))",
++            boxShadow: "0 8px 24px rgba(0,0,0,0.25)",
+           }}
+         >
            {toolbarPlugins.map((plugin) => (
              <iframe
                key={plugin.manifest.id}
@@ -1175,9 +1221,18 @@ index be404b4b..385c2ccb 100644
 -              src={plugin.entryUrl ?? undefined}
 +              src={plugin.entryUrl ? slotEntryUrl(plugin.entryUrl, "thread-toolbar") : undefined}
                sandbox="allow-scripts allow-forms allow-same-origin"
-               style={{
-                 height: 32,
-@@ -390,9 +617,9 @@ export function M3PluginSlotHost() {
+-              style={{
+-                height: 32,
+-                width: 180,
+-                border: "1px solid var(--border, #27272a)",
+-                borderRadius: 6,
+-                background: "transparent",
+-              }}
++              style={{ height: 36, width: "100%", border: 0, background: "transparent" }}
+             />
+           ))}
+         </div>
+@@ -390,9 +634,9 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -1189,7 +1244,7 @@ index be404b4b..385c2ccb 100644
              sandbox="allow-scripts allow-forms allow-same-origin"
              style={{ flex: 1, width: "100%", border: 0 }}
            />
-@@ -436,7 +663,7 @@ export function M3PluginSlotHost() {
+@@ -436,7 +680,7 @@ export function M3PluginSlotHost() {
              </button>
            </div>
            <iframe
@@ -1198,7 +1253,7 @@ index be404b4b..385c2ccb 100644
              title={activeTabPlugin.manifest.name}
              src={activeTabPlugin.entryUrl}
              sandbox="allow-scripts allow-forms allow-same-origin"
-@@ -494,9 +721,9 @@ export function M3PluginSlotHost() {
+@@ -494,9 +738,9 @@ export function M3PluginSlotHost() {
                </button>
              </div>
              <iframe
@@ -1210,7 +1265,7 @@ index be404b4b..385c2ccb 100644
                sandbox="allow-scripts allow-forms allow-same-origin"
                style={{ flex: 1, width: "100%", border: 0 }}
              />
-@@ -610,6 +837,15 @@ export function M3PluginSlotHost() {
+@@ -610,6 +854,15 @@ export function M3PluginSlotHost() {
                </button>
              </div>
  
@@ -1226,6 +1281,113 @@ index be404b4b..385c2ccb 100644
              <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
                {plugins.length === 0 ? (
                  <p style={{ fontSize: 12, opacity: 0.7, textAlign: "center", padding: "24px 0" }}>
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+index a68027c4..ae8b75b7 100644
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -1,5 +1,5 @@
+-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+-import type { ReactNode } from "react";
++import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, GaugeIcon, SettingsIcon } from "lucide-react";
++import { useSyncExternalStore, type ReactNode } from "react";
+ import { T, useGT } from "gt-react";
+ import { memo } from "react";
+ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+@@ -42,6 +42,12 @@ import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
+ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
+ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+ import { observeResize } from "~/lib/observeResize";
++import {
++  getStrataBridgeAvailability,
++  getStrataSpeedPanelOpen,
++  setStrataSpeedPanelOpen,
++  subscribeToStrataBridgeAvailability,
++} from "./strataBridgeAvailability";
+ 
+ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
+   isElectron,
+@@ -230,6 +236,16 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+   const navigateToMainApp = useNavigateToMainApp();
+   const gt = useGT();
+   const { isMobile, setOpenMobile } = useSidebar();
++  const strataBridgeEnabled = useSyncExternalStore(
++    subscribeToStrataBridgeAvailability,
++    getStrataBridgeAvailability,
++    () => false,
++  );
++  const speedPanelOpen = useSyncExternalStore(
++    subscribeToStrataBridgeAvailability,
++    getStrataSpeedPanelOpen,
++    () => false,
++  );
+   const isOnUtilityPage = useLocation({
+     select: (location) => isSidebarUtilityPage(location.pathname),
+   });
+@@ -305,6 +321,22 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+             label={gt("Usage")}
+             onClick={handleUsageClick}
+           />
++          {strataBridgeEnabled ? (
++            <SidebarUtilityItem
++              icon={<GaugeIcon />}
++              label={gt("Speed")}
++              onClick={() => {
++                const open = !speedPanelOpen;
++                setStrataSpeedPanelOpen(open);
++                window.dispatchEvent(
++                  new CustomEvent("m3-plugin:strata-bridge:speed-panel", {
++                    detail: { open },
++                  }),
++                );
++                if (isMobile) setOpenMobile(false);
++              }}
++            />
++          ) : null}
+         </>
+       )}
+       <SidebarThreadUndoNotice />
+diff --git a/apps/web/src/components/sidebar/strataBridgeAvailability.ts b/apps/web/src/components/sidebar/strataBridgeAvailability.ts
+new file mode 100644
+index 00000000..b57de50a
+--- /dev/null
++++ b/apps/web/src/components/sidebar/strataBridgeAvailability.ts
+@@ -0,0 +1,36 @@
++const listeners = new Set<() => void>();
++let available = false;
++let speedPanelOpen = false;
++
++export function getStrataBridgeAvailability(): boolean {
++  return available;
++}
++
++export function subscribeToStrataBridgeAvailability(listener: () => void): () => void {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++}
++
++export function setStrataBridgeAvailability(next: boolean): void {
++  const availabilityChanged = available !== next;
++  const panelChanged = !next && speedPanelOpen;
++  if (!availabilityChanged && !panelChanged) return;
++  available = next;
++  if (!next) speedPanelOpen = false;
++  for (const listener of listeners) listener();
++  if (panelChanged && typeof window !== "undefined") {
++    window.dispatchEvent(
++      new CustomEvent("m3-plugin:strata-bridge:speed-panel", { detail: { open: false } }),
++    );
++  }
++}
++
++export function getStrataSpeedPanelOpen(): boolean {
++  return speedPanelOpen;
++}
++
++export function setStrataSpeedPanelOpen(next: boolean): void {
++  if (speedPanelOpen === next) return;
++  speedPanelOpen = next;
++  for (const listener of listeners) listener();
++}
 diff --git a/apps/web/src/environments/primary/apiFetch.test.ts b/apps/web/src/environments/primary/apiFetch.test.ts
 new file mode 100644
 index 00000000..a44f42e0
