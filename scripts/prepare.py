@@ -2,10 +2,9 @@
 import argparse
 from pathlib import Path
 import re
-import subprocess
 
 
-def prepare(root: Path, source_patch: Path) -> None:
+def prepare(root: Path) -> None:
     path = root / 'scripts/build-desktop-artifact.ts'
     source = path.read_text(encoding='utf-8')
     old = 'buildConfig.publish = [publishConfig];'
@@ -18,17 +17,9 @@ def prepare(root: Path, source_patch: Path) -> None:
             raise RuntimeError(f'Build flag changed: {flag}')
     source = source.replace(old, 'buildConfig.publish = null;')
     path.write_text(source, encoding='utf-8')
-    subprocess.run(['git', '-C', str(root), 'apply', '--check', str(source_patch)], check=True)
-    subprocess.run(['git', '-C', str(root), 'apply', str(source_patch)], check=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('root', type=Path)
-    parser.add_argument(
-        '--source-patch',
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / 'patches/strata-bridge.patch',
-    )
-    args = parser.parse_args()
-    prepare(args.root, args.source_patch.resolve())
+    prepare(parser.parse_args().root)

@@ -100,19 +100,14 @@ jobs:
             - uses: actions/setup-python@v6
               with:
                   python-version: '3.12'
-            - name: Source privacy gate and M3 integration patches
+            - name: Source privacy gate and update isolation patch
               shell: pwsh
               run: |
                   python control/scripts/privacy_check.py upstream control/config/privacy-allowlist.json
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                   python control/scripts/prepare.py upstream
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                  git -C upstream diff --check
-                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                  python control/scripts/privacy_check.py upstream control/config/privacy-allowlist.json
-                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                  git -C upstream diff --stat
-                  git -C upstream status --short
+                  git -C upstream diff -- scripts/build-desktop-artifact.ts
             - name: Verify compiler
               shell: pwsh
               run: |

@@ -1,6 +1,6 @@
 # M3 Code Windows x64 個人配布ビルダー
 
-非公式のビルド専用リポジトリ。M3 Code 本体のフォークは不要。毎日 JST 03:17 頃に上流 main を確認し、未配布のコミットのみ Windows Server 2022 でビルドする。ビルド時に `patches/strata-bridge.patch` を適用し、Strata-friend用のCloudflare Accessプロキシと生成速度Bridgeを組み込む。Windows 側は JST に限らず端末ローカル時刻 09:00 に更新を確認し、ダイアログで承認してからダウンロード、バックアップ、通常の NSIS インストールを行う。Tailscale / Docker / WSL / Android Studio は不要。
+非公式のビルド専用リポジトリ。M3 Code 本体のフォークは不要。毎日 JST 03:17 頃に上流 main を確認し、未配布のコミットのみ Windows Server 2022 でビルドする。Windows 側は JST に限らず端末ローカル時刻 09:00 に更新を確認し、ダイアログで承認してからダウンロード、バックアップ、通常の NSIS インストールを行う。Tailscale / Docker / WSL / Android Studio は不要。
 
 [![Build status](https://github.com/zwnj/m3code-windows-builds/actions/workflows/build-windows.yml/badge.svg)](https://github.com/zwnj/m3code-windows-builds/actions/workflows/build-windows.yml) · [最新配布](https://github.com/zwnj/m3code-windows-builds/releases/latest) · [上流 main](https://github.com/MiaAI-Lab/m3code/commits/main/)
 

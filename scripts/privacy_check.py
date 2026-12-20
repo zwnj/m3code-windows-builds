@@ -23,9 +23,7 @@ def main():
     allowed = json.loads(args.allowlist.read_text(encoding='utf-8'))
     if not isinstance(allowed, dict) or any(not isinstance(v, str) or not v.strip() for v in allowed.values()):
         raise ValueError('Allowlist must map finding IDs to review reasons')
-    files = subprocess.check_output(
-        ['git', '-C', str(args.root), 'ls-files', '--cached', '--others', '--exclude-standard', '-z']
-    ).decode().split('\0')
+    files = subprocess.check_output(['git', '-C', str(args.root), 'ls-files', '-z']).decode().split('\0')
     failures = []
     count = 0
     for name in files:
